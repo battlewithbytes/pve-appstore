@@ -1603,6 +1603,12 @@ func (e *Engine) ReconfigureInstall(installID string, req ReconfigureRequest) (*
 		inst.MemoryMB = req.MemoryMB
 	}
 
+	// Apply onboot (auto-start) change via Proxmox API — works on running or stopped containers
+	if req.OnBoot != nil && *req.OnBoot != inst.OnBoot {
+		resourceChanged = true
+		inst.OnBoot = *req.OnBoot
+	}
+
 	if resourceChanged {
 		params := url.Values{}
 		if req.Cores > 0 {
@@ -1610,6 +1616,13 @@ func (e *Engine) ReconfigureInstall(installID string, req ReconfigureRequest) (*
 		}
 		if req.MemoryMB > 0 {
 			params.Set("memory", strconv.Itoa(inst.MemoryMB))
+		}
+		if req.OnBoot != nil {
+			if inst.OnBoot {
+				params.Set("onboot", "1")
+			} else {
+				params.Set("onboot", "0")
+			}
 		}
 		if err := e.cm.UpdateConfig(ctx, inst.CTID, params); err != nil {
 			return nil, fmt.Errorf("updating container config: %w", err)

@@ -950,8 +950,20 @@ func stepHealthcheck(ctx *installContext) error {
 	return nil
 }
 
+// unresolvedPlaceholder matches any leftover {{...}} template token so it never
+// leaks to the UI when its source input/output was blank or undefined.
+var unresolvedPlaceholder = regexp.MustCompile(`\{\{[^}]*\}\}`)
+
 func stepCollectOutputs(ctx *installContext) error {
-	if len(ctx.manifest.Outputs) == 0 {
+	// Outputs the provision script emitted at runtime (@@APPLOG@@ level=output).
+	// These are authoritative — they reflect values observed inside the container
+	// (e.g. an auto-generated password) that templates can't know.
+	runtime := ctx.job.Outputs
+	if runtime == nil {
+		runtime = map[string]string{}
+	}
+
+	if len(ctx.manifest.Outputs) == 0 && len(runtime) == 0 {
 		ctx.info("No outputs defined")
 		return nil
 	}
@@ -961,6 +973,12 @@ func stepCollectOutputs(ctx *installContext) error {
 
 	outputs := make(map[string]string)
 	for _, out := range ctx.manifest.Outputs {
+		// A runtime-emitted value for this key wins over the manifest template.
+		if rv, ok := runtime[out.Key]; ok {
+			outputs[out.Key] = rv
+			ctx.info("Output: %s = (from provision)", out.Label)
+			continue
+		}
 		value := out.Value
 		// Replace template variables (support both {{IP}} and {{ip}})
 		value = strings.ReplaceAll(value, "{{IP}}", ip)
@@ -968,8 +986,17 @@ func stepCollectOutputs(ctx *installContext) error {
 		for k, v := range ctx.job.Inputs {
 			value = strings.ReplaceAll(value, "{{"+k+"}}", v)
 		}
+		// Strip any placeholder whose source was blank/undefined so the raw
+		// {{...}} token is never shown to the user.
+		value = unresolvedPlaceholder.ReplaceAllString(value, "")
 		outputs[out.Key] = value
 		ctx.info("Output: %s = %s", out.Label, value)
+	}
+	// Preserve runtime-only outputs that aren't declared in the manifest.
+	for k, v := range runtime {
+		if _, ok := outputs[k]; !ok {
+			outputs[k] = v
+		}
 	}
 
 	ctx.job.Outputs = outputs

@@ -212,6 +212,7 @@ type EditRequest struct {
 type ReconfigureRequest struct {
 	Cores    int               `json:"cores,omitempty"`
 	MemoryMB int               `json:"memory_mb,omitempty"`
+	OnBoot   *bool             `json:"onboot,omitempty"`
 	Inputs   map[string]string `json:"inputs,omitempty"`
 }
 

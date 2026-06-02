@@ -103,9 +103,10 @@ type ProvisioningSpec struct {
 }
 
 type OutputSpec struct {
-	Key   string `yaml:"key" json:"key"`
-	Label string `yaml:"label" json:"label"`
-	Value string `yaml:"value" json:"value"`
+	Key    string `yaml:"key" json:"key"`
+	Label  string `yaml:"label" json:"label"`
+	Value  string `yaml:"value" json:"value"`
+	Secret bool   `yaml:"secret,omitempty" json:"secret,omitempty"` // mask in UI until revealed
 }
 
 // VolumeSpec declares a persistent volume mount for an app.

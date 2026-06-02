@@ -124,6 +124,7 @@ export interface AppOutput {
   key: string;
   label: string;
   value: string;
+  secret?: boolean;
 }
 
 export interface VolumeSpec {
@@ -320,6 +321,7 @@ export interface EditRequest {
   memory_mb?: number;
   disk_gb?: number;
   bridge?: string;
+  onboot?: boolean;
   inputs?: Record<string, string>;
   devices?: DevicePassthrough[] | null;
   cpu_pin?: string | null;
@@ -329,6 +331,7 @@ export interface EditRequest {
 export interface ReconfigureRequest {
   cores?: number;
   memory_mb?: number;
+  onboot?: boolean;
   inputs?: Record<string, string>;
 }
 
