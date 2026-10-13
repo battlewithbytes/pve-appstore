@@ -20,7 +20,8 @@ export function copyToClipboard(text: string): Promise<void> {
       ta.select()
       const ok = document.execCommand('copy')
       document.body.removeChild(ta)
-      ok ? resolve() : reject(new Error('copy command failed'))
+      if (ok) resolve()
+      else reject(new Error('copy command failed'))
     } catch (e) {
       reject(e)
     }
