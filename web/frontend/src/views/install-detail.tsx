@@ -90,7 +90,8 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
       setUpdating(true)
       setShowUpdateDialog(false)
       try {
-        const j = await api.update(detail.id)
+        // The dialog the user just confirmed states that the old container is destroyed.
+        const j = await api.update(detail.id, { acknowledge_data_loss: true })
         window.location.hash = `#/job/${j.id}`
       } catch (e: unknown) {
         alert(e instanceof Error ? e.message : 'Update failed')
@@ -113,7 +114,8 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
           await api.reconfigure(detail.id, reconfReq)
           fetchDetail()
         } else {
-          const j = await api.editInstall(detail.id, req)
+          // The rebuild banner the user confirmed states that the old container is destroyed.
+          const j = await api.editInstall(detail.id, { ...req, acknowledge_data_loss: true })
           window.location.hash = `#/job/${j.id}`
         }
       } catch (e: unknown) {
@@ -250,7 +252,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
       {/* Uninstalled with volumes banner */}
       {isUninstalled && hasVolumes && (
         <div className="mt-4 p-3 bg-primary/10 border border-primary/30 rounded-lg">
-          <span className="text-primary text-sm font-mono">Data preserved: {detail.mount_points!.length} volume(s) available for reinstall</span>
+          <span className="text-primary text-sm font-mono">This record lists {detail.mount_points!.length} volume(s) from the old container. They can't be verified (Proxmox deleted them with the container, and the volume IDs may since have been reused), so reinstall is refused. Delete this record and install fresh.</span>
         </div>
       )}
 
@@ -339,22 +341,7 @@ export function UninstallDialog({ appName, ctid, mountPoints, onConfirm, onCance
   useEscapeKey(onCancel)
   const volumes = mountPoints.filter(mp => mp.type === 'volume' || !mp.type)
   const binds = mountPoints.filter(mp => mp.type === 'bind')
-  const [kept, setKept] = useState<Set<string>>(() => new Set(volumes.map(v => v.name)))
   const [deleteBinds, setDeleteBinds] = useState<Set<string>>(new Set())
-
-  const allKept = volumes.length > 0 && kept.size === volumes.length
-  const noneKept = volumes.length === 0 || kept.size === 0
-
-  const toggleAll = () => {
-    if (allKept) setKept(new Set())
-    else setKept(new Set(volumes.map(v => v.name)))
-  }
-
-  const toggle = (name: string) => {
-    const next = new Set(kept)
-    if (next.has(name)) next.delete(name); else next.add(name)
-    setKept(next)
-  }
 
   const toggleBind = (hostPath: string) => {
     const next = new Set(deleteBinds)
@@ -370,34 +357,18 @@ export function UninstallDialog({ appName, ctid, mountPoints, onConfirm, onCance
 
         {volumes.length > 0 && (
           <div className="mb-4">
-            <label className="flex items-center gap-3 cursor-pointer p-3 bg-bg-secondary rounded-lg mb-2">
-              <input type="checkbox" checked={allKept} ref={el => { if (el) el.indeterminate = !allKept && !noneKept }} onChange={toggleAll} className="w-4 h-4 accent-primary" />
-              <div>
-                <span className="text-sm text-text-primary font-medium">Keep managed volumes</span>
-                <p className="text-xs text-text-muted mt-0.5">
-                  {allKept ? `All ${volumes.length} volume(s) preserved` : noneKept ? 'All volumes will be destroyed' : `${kept.size} of ${volumes.length} volume(s) preserved`}
-                </p>
-              </div>
-            </label>
-
+            <h3 className="text-xs font-semibold text-text-muted mb-2 uppercase tracking-wider font-mono">Managed volumes</h3>
             <div className="space-y-1">
-              {volumes.map(mp => {
-                const isKept = kept.has(mp.name)
-                return (
-                  <label key={mp.index} className={`flex items-center gap-2.5 text-xs font-mono px-3 py-2 rounded cursor-pointer transition-colors ${isKept ? 'bg-primary/10 text-primary hover:bg-primary/15' : 'bg-status-stopped/10 text-status-stopped hover:bg-status-stopped/15'}`}>
-                    <input type="checkbox" checked={isKept} onChange={() => toggle(mp.name)} className="w-3.5 h-3.5 accent-primary" />
-                    <span className="flex-1">{mp.name} <span className="text-text-muted">({mp.mount_path})</span></span>
-                    <span className="text-[10px] uppercase font-bold">{isKept ? 'keep' : 'destroy'}</span>
-                  </label>
-                )
-              })}
+              {volumes.map(mp => (
+                <div key={mp.index} className="flex items-center gap-2.5 text-xs font-mono px-3 py-2 rounded bg-status-stopped/10 text-status-stopped">
+                  <span className="flex-1">{mp.name} <span className="text-text-muted">({mp.mount_path})</span></span>
+                  <span className="text-[10px] uppercase font-bold">destroy</span>
+                </div>
+              ))}
             </div>
-
-            {noneKept && volumes.length > 0 && (
-              <div className="mt-3 p-2.5 bg-status-stopped/10 border border-status-stopped/30 rounded text-status-stopped text-xs font-mono">
-                Warning: This will permanently delete all data in these volumes.
-              </div>
-            )}
+            <div className="mt-3 p-2.5 bg-status-stopped/10 border border-status-stopped/30 rounded text-status-stopped text-xs font-mono">
+              Warning: This permanently deletes all data in these volumes. Proxmox deletes a container's data volumes when the container is destroyed, so they can't be kept yet. Back up anything you need first.
+            </div>
           </div>
         )}
 
@@ -431,7 +402,7 @@ export function UninstallDialog({ appName, ctid, mountPoints, onConfirm, onCance
 
         <div className="flex gap-3 justify-end">
           <button onClick={onCancel} className="px-5 py-2.5 text-sm font-semibold border border-border rounded-lg cursor-pointer text-text-secondary bg-transparent hover:border-text-secondary transition-colors font-mono">Cancel</button>
-          <button onClick={() => onConfirm(Array.from(kept), Array.from(deleteBinds))} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-status-stopped text-white hover:opacity-90 transition-all font-mono">
+          <button onClick={() => onConfirm([], Array.from(deleteBinds))} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-status-stopped text-white hover:opacity-90 transition-all font-mono">
             Uninstall
           </button>
         </div>
@@ -460,7 +431,7 @@ export function UpdateDialog({ appName, ctid, currentVersion, newVersion, isRunn
         )}
 
         <p className="text-xs text-text-muted mb-4 font-mono">
-          This will destroy the current container and create a new one with the latest version. Data volumes (if any) will be preserved and reattached.
+          This destroys the current container and everything stored inside it, then creates a new one with the latest version. Bind-mounted host folders are kept. Apps with managed data volumes can't be updated yet: Proxmox deletes a container's data volumes when the container is destroyed, so they can't be kept yet.
         </p>
 
         <div className="flex gap-3 justify-end">
@@ -580,7 +551,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
         {hasChanges && (
           needsRebuild ? (
             <div className="mb-4 p-2.5 bg-status-warning/10 border border-status-warning/30 rounded text-status-warning text-xs font-mono">
-              Container will be rebuilt to apply these changes.{isRunning ? ' It will be stopped during this operation.' : ''} Data volumes and MAC address (IP) will be preserved.
+              Container will be rebuilt to apply these changes.{isRunning ? ' It will be stopped during this operation.' : ''} Everything stored inside the container is lost; bind-mounted host folders and the MAC address (IP) are kept. Apps with managed data volumes can't be rebuilt yet.
             </div>
           ) : (
             <div className="mb-4 p-2.5 bg-primary/10 border border-primary/30 rounded text-primary text-xs font-mono">

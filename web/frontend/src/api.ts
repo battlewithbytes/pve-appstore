@@ -107,7 +107,7 @@ export const api = {
       body: JSON.stringify(overrides || {}),
     }),
 
-  update: (id: string, overrides?: { cores?: number; memory_mb?: number; disk_gb?: number; storage?: string; bridge?: string; inputs?: Record<string, string> }) =>
+  update: (id: string, overrides?: { cores?: number; memory_mb?: number; disk_gb?: number; storage?: string; bridge?: string; inputs?: Record<string, string>; acknowledge_data_loss?: boolean }) =>
     fetchJSON<Job>(`${BASE}/installs/${id}/update`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

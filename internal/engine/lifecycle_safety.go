@@ -1,0 +1,248 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// retrySleep pauses between destroy attempts; tests replace it.
+var retrySleep = time.Sleep
+
+const destroyAttempts = 5
+
+// ErrRefused is returned when an operation is refused because it would destroy
+// data the caller has not agreed to lose, or that the appstore cannot protect.
+type ErrRefused struct {
+	Reason string
+}
+
+func (e *ErrRefused) Error() string { return e.Reason }
+
+// managedVolumeNames returns the names of Proxmox-managed volumes (type
+// "volume") among mps. Bind mounts live on the host and survive a destroy.
+func managedVolumeNames(mps []MountPoint) []string {
+	var names []string
+	for _, mp := range mps {
+		if mp.Type == "volume" {
+			names = append(names, mp.Name)
+		}
+	}
+	return names
+}
+
+// refuseManagedVolumes refuses an operation that would destroy a container
+// holding managed volumes.
+//
+// Detaching a volume does not protect it: Proxmox turns a deleted mpN into
+// unusedN, and destroying the container frees every volume it owns, unused ones
+// included (PVE::LXC::destroy_lxc_container). Until volumes can be handed to a
+// replacement container, the only safe answer is to refuse before touching
+// anything.
+func refuseManagedVolumes(op string, mps []MountPoint) error {
+	names := managedVolumeNames(mps)
+	if len(names) == 0 {
+		return nil
+	}
+	return &ErrRefused{Reason: fmt.Sprintf(
+		"refusing to %s: it would destroy the data in managed volume(s) %s. "+
+			"Proxmox deletes a container's volumes when the container is destroyed, even after "+
+			"they are detached, so the appstore cannot preserve them across a rebuild yet. "+
+			"Back up the data first, or wait for volume-preserving rebuilds",
+		op, strings.Join(names, ", "))}
+}
+
+// requireDataLossAck refuses a rebuild that the caller has not confirmed. A
+// rebuild destroys the old container's root filesystem, and with it any state
+// the app keeps there (databases, settings, downloaded models...).
+func requireDataLossAck(op string, ack bool) error {
+	if ack {
+		return nil
+	}
+	return &ErrRefused{Reason: fmt.Sprintf(
+		"%s destroys the current container and everything stored in its root filesystem; "+
+			"resend with acknowledge_data_loss=true to confirm", op)}
+}
+
+var volumeKeyRe = regexp.MustCompile(`^(mp|unused)\d+$`)
+
+// configManagedVolumes lists the managed volumes referenced by a container
+// config (mpN or unusedN whose source is a storage volume, not a host path).
+func configManagedVolumes(cfg map[string]interface{}) []string {
+	var vols []string
+	for k, v := range cfg {
+		if !volumeKeyRe.MatchString(k) {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		src := strings.SplitN(s, ",", 2)[0]
+		if strings.HasPrefix(src, "/") {
+			continue // bind mount or device: not freed by destroy
+		}
+		vols = append(vols, k+"="+src)
+	}
+	sort.Strings(vols)
+	return vols
+}
+
+// destroyWithRetry destroys ctid, treating "already gone" as success. ctx should
+// not be cancellable: an interrupted destroy leaves the container half-removed.
+func (e *Engine) destroyWithRetry(ctx context.Context, ctid int, warn func(string, ...interface{})) error {
+	var err error
+	for attempt := 0; attempt < destroyAttempts; attempt++ {
+		if attempt > 0 {
+			retrySleep(3 * time.Second)
+		}
+		err = e.cm.Destroy(ctx, ctid)
+		if err == nil || isContainerGone(err) {
+			return nil
+		}
+		warn("Destroy attempt %d for CT %d failed: %v", attempt+1, ctid, err)
+	}
+	return err
+}
+
+// retireContainer stops and destroys the container an install is being rebuilt
+// from. It re-reads the live config first and refuses if any managed volume is
+// still attached or unused, so data the install record does not know about
+// (or that a caller forgot to check) is never freed by a rebuild.
+func (e *Engine) retireContainer(jobCtx context.Context, ctid int, ictx *installContext) error {
+	ctx := context.WithoutCancel(jobCtx)
+	cfg, err := e.cm.GetConfig(ctx, ctid)
+	if err != nil {
+		if isContainerGone(err) {
+			ictx.warn("Old container %d no longer exists", ctid)
+			return nil
+		}
+		return fmt.Errorf("reading config of CT %d before destroy: %w", ctid, err)
+	}
+	if vols := configManagedVolumes(cfg); len(vols) > 0 {
+		return &ErrRefused{Reason: fmt.Sprintf(
+			"CT %d has managed volume(s) %s that would be deleted with it; refusing to destroy it",
+			ctid, strings.Join(vols, ", "))}
+	}
+
+	ictx.info("Stopping and destroying old container CT %d...", ctid)
+	if err := e.cm.Shutdown(ctx, ctid, 30); err != nil {
+		_ = e.cm.Stop(ctx, ctid)
+	}
+	if err := e.destroyWithRetry(ctx, ctid, ictx.warn); err != nil {
+		return fmt.Errorf("destroy old container %d: %w", ctid, err)
+	}
+	ictx.info("Old container %d destroyed", ctid)
+	retrySleep(3 * time.Second) // let storage cleanup settle before re-creating
+	return nil
+}
+
+// destroyOwnedCT removes the container this job created, and only that one. A
+// container the job merely allocated an ID for, or one whose creation was never
+// confirmed, is reported and left alone.
+func (e *Engine) destroyOwnedCT(ictx *installContext) {
+	ct := ictx.job.CreatedCTID
+	if ct <= 0 {
+		if ictx.job.CTID > 0 {
+			ictx.warn("Not destroying CT %d: this job never confirmed creating it. Check it by hand if it exists.", ictx.job.CTID)
+		}
+		return
+	}
+	ictx.info("Cleaning up container %d created by this job...", ct)
+	ctx := context.Background()
+	_ = e.cm.Stop(ctx, ct)
+	if err := e.destroyWithRetry(ctx, ct, ictx.warn); err != nil {
+		ictx.warn("Failed to destroy container %d: %v", ct, err)
+		return
+	}
+	ictx.info("Container %d destroyed", ct)
+}
+
+// recordCreated marks ctid as created by this job and persists that before
+// anything else can fail, so cleanup and restart recovery know they own it.
+func (ictx *installContext) recordCreated(ctid int) error {
+	ictx.job.CreatedCTID = ctid
+	ictx.job.UpdatedAt = time.Now()
+	if err := ictx.engine.store.UpdateJob(ictx.job); err != nil {
+		return fmt.Errorf("recording created container %d: %w", ctid, err)
+	}
+	return nil
+}
+
+// finish moves a job to a terminal state and persists it.
+func (ictx *installContext) finish(state, errMsg string) {
+	ictx.job.State = state
+	ictx.job.Error = errMsg
+	now := time.Now()
+	ictx.job.UpdatedAt = now
+	ictx.job.CompletedAt = &now
+	if err := ictx.engine.store.UpdateJob(ictx.job); err != nil {
+		fmt.Printf("  engine:  error: saving job %s as %s: %v\n", ictx.job.ID, state, err)
+	}
+}
+
+// launch runs fn for job in the background with a cancellable context that
+// CancelJob can reach, and calls release (the job's reservations) once fn has
+// returned, i.e. after the result has been persisted.
+func (e *Engine) launch(job *Job, release func(), fn func(ctx context.Context)) {
+	ctx, cancel := context.WithCancel(context.Background())
+	e.mu.Lock()
+	e.cancels[job.ID] = cancel
+	e.mu.Unlock()
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			delete(e.cancels, job.ID)
+			e.mu.Unlock()
+			cancel()
+			if release != nil {
+				release()
+			}
+		}()
+		fn(ctx)
+	}()
+}
+
+// runPipeline runs steps in order with cancellation checks between them. It
+// returns true on success. On failure or cancellation it has already marked the
+// job failed/cancelled and destroyed the container this job created (if any).
+func (e *Engine) runPipeline(ictx *installContext, steps []pipelineStep) bool {
+	releaseCTIDLock := func() {
+		if ictx.ctidLocked {
+			e.ctidMu.Unlock()
+			ictx.ctidLocked = false
+		}
+	}
+	for _, step := range steps {
+		if ictx.ctx.Err() != nil {
+			releaseCTIDLock()
+			ictx.warn("Job cancelled by user")
+			e.cleanupCancelledJob(ictx)
+			return false
+		}
+		ictx.transition(step.state)
+		if err := step.fn(ictx); err != nil {
+			releaseCTIDLock()
+			if ictx.ctx.Err() != nil {
+				ictx.warn("Job cancelled by user during %s", step.state)
+				e.cleanupCancelledJob(ictx)
+				return false
+			}
+			ictx.log("error", "Failed at %s: %v", step.state, err)
+			ictx.finish(StateFailed, fmt.Sprintf("%s: %v", step.state, err))
+			e.destroyOwnedCT(ictx)
+			return false
+		}
+	}
+	return true
+}
+
+// preflightSteps are the install steps with no side effects on Proxmox. Rebuilds
+// run them before touching the old container.
+var preflightSteps = installSteps[:3]
+
+// createSteps are the remaining steps, from CTID allocation on.
+var createSteps = installSteps[3:]

@@ -22,12 +22,15 @@ const (
 	inputsPath = "/opt/appstore/inputs.json"
 	// permissionsPath is where the JSON permissions file is written inside containers.
 	permissionsPath = "/opt/appstore/permissions.json"
-	// hostTmpDir is where temp files are written on the host before pushing
-	// into containers. We use /var/lib/pve-appstore instead of /tmp because
-	// the service runs with PrivateTmp=yes — nsenter escapes the mount
-	// namespace so pct push sees the real filesystem, not the private /tmp.
-	hostTmpDir = "/var/lib/pve-appstore/tmp"
 )
+
+// hostTmpDir is where temp files are written on the host before pushing
+// into containers. We use /var/lib/pve-appstore instead of /tmp because
+// the service runs with PrivateTmp=yes — nsenter escapes the mount
+// namespace so pct push sees the real filesystem, not the private /tmp.
+// A variable only so tests can point it at a temp dir.
+var hostTmpDir = "/var/lib/pve-appstore/tmp"
+
 
 // basePackages are common utilities installed in every container before
 // provisioning runs. This prevents individual apps from needing to install

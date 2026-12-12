@@ -426,12 +426,17 @@ func (e *Engine) runStackInstall(bgCtx context.Context, job *Job, stackID, osTem
 	}
 
 	ctx.info("Creating container %d (template=%s, %d cores, %d MB, %d GB)", ctid, template, opts.Cores, opts.MemoryMB, opts.RootFSSize)
-	if err := e.cm.Create(bgCtx, opts); err != nil {
+	if err := e.cm.Create(context.WithoutCancel(bgCtx), opts); err != nil {
 		e.ctidMu.Unlock()
+		ctx.warn("Creating CT %d failed; Proxmox may have left a partial container. It will not be destroyed automatically.", ctid)
 		ctx.failJob("create_container: %v", err)
 		return
 	}
 	e.ctidMu.Unlock()
+	if err := ctx.recordCreated(ctid); err != nil {
+		ctx.failJob("create_container: %v", err)
+		return
+	}
 
 	// Apply bind mounts post-creation via pct set (requires sudo/nsenter)
 	for _, bm := range bindMounts {
@@ -799,24 +804,8 @@ func (e *Engine) runStackInstall(bgCtx context.Context, job *Job, stackID, osTem
 func (ctx *installContext) failJob(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	ctx.log("error", "Failed: %s", msg)
-	ctx.job.State = StateFailed
-	ctx.job.Error = msg
-	now := time.Now()
-	ctx.job.UpdatedAt = now
-	ctx.job.CompletedAt = &now
-	ctx.engine.store.UpdateJob(ctx.job)
-	// Destroy the container if one was created
-	if ctx.job.CTID > 0 {
-		ctx.info("Cleaning up container %d after failure...", ctx.job.CTID)
-		cleanCtx := context.Background()
-		_ = ctx.engine.cm.Stop(cleanCtx, ctx.job.CTID)
-		time.Sleep(2 * time.Second)
-		if dErr := ctx.engine.cm.Destroy(cleanCtx, ctx.job.CTID); dErr != nil {
-			ctx.warn("Failed to destroy container %d: %v", ctx.job.CTID, dErr)
-		} else {
-			ctx.info("Container %d destroyed", ctx.job.CTID)
-		}
-	}
+	ctx.finish(StateFailed, msg)
+	ctx.engine.destroyOwnedCT(ctx)
 }
 
 // mergeAllPermissions computes the union of all apps' permission specs.

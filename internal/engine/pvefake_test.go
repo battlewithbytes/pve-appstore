@@ -1,0 +1,326 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/battlewithbytes/pve-appstore/internal/pct"
+)
+
+// pveFake is a ContainerManager that models the Proxmox behaviour the
+// lifecycle code depends on, including the parts that make naive volume
+// "preservation" destructive:
+//
+//   - deleting mpN from a stopped CT's config turns it into unusedN
+//     (PVE::LXC::Config::vmconfig_apply_pending); on a running CT the delete
+//     stays pending and mpN remains;
+//   - destroying a CT frees every volume it owns that its config references,
+//     unused entries included (PVE::LXC::destroy_lxc_container), whatever
+//     destroy-unreferenced-disks says.
+//
+// Volumes are "storage:subvol-<owner>-disk-<n>"; owner is parsed from the name.
+type pveFake struct {
+	mu       sync.Mutex
+	nextID   int
+	cts      map[int]*fakeCT
+	volumes  map[string]bool // existing volume IDs
+	calls    []string
+	failExec bool // provisioning commands fail
+
+	// blockStorage, if set, makes GetStorageInfo wait until it is closed
+	// (lets a test cancel a job during preflight).
+	blockStorage   chan struct{}
+	storageEntered chan struct{}
+}
+
+type fakeCT struct {
+	running bool
+	config  map[string]string
+}
+
+var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
+
+func newPVEFake() *pveFake {
+	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}}
+}
+
+func (f *pveFake) record(format string, args ...interface{}) {
+	f.calls = append(f.calls, fmt.Sprintf(format, args...))
+}
+
+// addCT creates an existing container with the given config entries.
+func (f *pveFake) addCT(ctid int, running bool, cfg map[string]string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := &fakeCT{running: running, config: map[string]string{"net0": "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:00:00:01,ip=dhcp"}}
+	for k, v := range cfg {
+		c.config[k] = v
+		if src := strings.SplitN(v, ",", 2)[0]; !strings.HasPrefix(src, "/") {
+			f.volumes[src] = true
+		}
+	}
+	f.cts[ctid] = c
+}
+
+func (f *pveFake) exists(ctid int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.cts[ctid]
+	return ok
+}
+
+func (f *pveFake) volumeExists(id string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.volumes[id]
+}
+
+func (f *pveFake) called(prefix string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func gone(ctid int) error {
+	return fmt.Errorf("proxmox API 500: Configuration file 'nodes/zeus/lxc/%d.conf' does not exist", ctid)
+}
+
+func (f *pveFake) AllocateCTID(ctx context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for f.cts[f.nextID] != nil {
+		f.nextID++
+	}
+	return f.nextID, nil
+}
+
+func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("create %d", opts.CTID)
+	if f.cts[opts.CTID] != nil {
+		return fmt.Errorf("CT %d already exists", opts.CTID)
+	}
+	c := &fakeCT{config: map[string]string{"rootfs": fmt.Sprintf("%s:subvol-%d-disk-0", opts.Storage, opts.CTID)}}
+	f.volumes[c.config["rootfs"]] = true
+	for _, mp := range opts.MountPoints {
+		key := fmt.Sprintf("mp%d", mp.Index)
+		if mp.Type == "bind" {
+			c.config[key] = mp.HostPath + ",mp=" + mp.MountPath
+			continue
+		}
+		vol := mp.VolumeID
+		if vol == "" {
+			vol = fmt.Sprintf("%s:subvol-%d-disk-%d", mp.Storage, opts.CTID, mp.Index+1)
+			f.volumes[vol] = true
+		}
+		c.config[key] = vol + ",mp=" + mp.MountPath
+	}
+	f.cts[opts.CTID] = c
+	return nil
+}
+
+func (f *pveFake) Start(ctx context.Context, ctid int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("start %d", ctid)
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	c.running = true
+	return nil
+}
+
+func (f *pveFake) stop(ctid int, verb string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("%s %d", verb, ctid)
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	c.running = false
+	return nil
+}
+
+func (f *pveFake) Stop(ctx context.Context, ctid int) error { return f.stop(ctid, "stop") }
+func (f *pveFake) Shutdown(ctx context.Context, ctid int, timeout int) error {
+	return f.stop(ctid, "shutdown")
+}
+
+func (f *pveFake) Destroy(ctx context.Context, ctid int, keepVolumes ...bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("destroy %d", ctid)
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	// destroy_lxc_container: free every owned volume referenced by the config,
+	// unused entries included. keepVolumes (destroy-unreferenced-disks=0) only
+	// controls an extra scan and does not change this.
+	for k, v := range c.config {
+		if k != "rootfs" && !volumeKeyRe.MatchString(k) {
+			continue
+		}
+		src := strings.SplitN(v, ",", 2)[0]
+		if m := fakeVolRe.FindStringSubmatch(src); m != nil {
+			if owner, _ := strconv.Atoi(m[1]); owner == ctid {
+				delete(f.volumes, src)
+			}
+		}
+	}
+	delete(f.cts, ctid)
+	return nil
+}
+
+func (f *pveFake) Status(ctx context.Context, ctid int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.cts[ctid]
+	if c == nil {
+		return "", gone(ctid)
+	}
+	if c.running {
+		return "running", nil
+	}
+	return "stopped", nil
+}
+
+func (f *pveFake) StatusDetail(ctx context.Context, ctid int) (*ContainerStatusDetail, error) {
+	s, err := f.Status(ctx, ctid)
+	if err != nil {
+		return nil, err
+	}
+	return &ContainerStatusDetail{Status: s}, nil
+}
+
+func (f *pveFake) ResolveTemplate(ctx context.Context, name, storage string) string { return name }
+
+func (f *pveFake) Exec(ctid int, command []string) (*pct.ExecResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return &pct.ExecResult{ExitCode: 0}, nil
+}
+
+func (f *pveFake) ExecStream(ctid int, command []string, onLine func(line string)) (*pct.ExecResult, error) {
+	f.mu.Lock()
+	fail := f.failExec
+	f.mu.Unlock()
+	if fail {
+		return &pct.ExecResult{ExitCode: 1}, nil
+	}
+	return &pct.ExecResult{ExitCode: 0}, nil
+}
+
+func (f *pveFake) ExecScript(ctid int, scriptPath string, env map[string]string) (*pct.ExecResult, error) {
+	return f.ExecStream(ctid, nil, nil)
+}
+
+func (f *pveFake) Push(ctid int, src, dst, perms string) error { return nil }
+func (f *pveFake) GetIP(ctid int) (string, error)              { return "10.0.0.5", nil }
+
+func (f *pveFake) GetConfig(ctx context.Context, ctid int) (map[string]interface{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.cts[ctid]
+	if c == nil {
+		return nil, gone(ctid)
+	}
+	out := make(map[string]interface{}, len(c.config))
+	for k, v := range c.config {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (f *pveFake) UpdateConfig(ctx context.Context, ctid int, params url.Values) error { return nil }
+
+// DetachMountPoints models update_pct_config: on a stopped CT mpN becomes
+// unusedN; on a running CT the delete stays pending and mpN remains.
+func (f *pveFake) DetachMountPoints(ctx context.Context, ctid int, indexes []int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("detach %d %v", ctid, indexes)
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	if c.running {
+		return nil
+	}
+	for _, idx := range indexes {
+		key := fmt.Sprintf("mp%d", idx)
+		v, ok := c.config[key]
+		if !ok {
+			continue
+		}
+		delete(c.config, key)
+		if src := strings.SplitN(v, ",", 2)[0]; !strings.HasPrefix(src, "/") {
+			for i := 0; ; i++ {
+				uk := fmt.Sprintf("unused%d", i)
+				if _, used := c.config[uk]; !used {
+					c.config[uk] = src
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (f *pveFake) GetStorageInfo(ctx context.Context, storageID string) (*StorageInfo, error) {
+	if f.blockStorage != nil {
+		if f.storageEntered != nil {
+			select {
+			case f.storageEntered <- struct{}{}:
+			default:
+			}
+		}
+		<-f.blockStorage
+	}
+	return &StorageInfo{ID: storageID, Type: "zfspool"}, nil
+}
+
+func (f *pveFake) ListStorages(ctx context.Context) ([]StorageInfo, error) {
+	return []StorageInfo{{ID: "fast-pool", Type: "zfspool"}}, nil
+}
+
+func (f *pveFake) ListBridges(ctx context.Context) ([]BridgeInfo, error) {
+	return []BridgeInfo{{Name: "vmbr0"}}, nil
+}
+
+func (f *pveFake) ConfigureDevices(ctid int, devices []DevicePassthrough) error { return nil }
+func (f *pveFake) MountHostPath(ctid int, mpIndex int, hostPath, containerPath string, readOnly bool) error {
+	return nil
+}
+func (f *pveFake) AppendLXCConfig(ctid int, lines []string) error { return nil }
+func (f *pveFake) ListOSTemplates(ctx context.Context) ([]OSTemplate, error) {
+	return nil, nil
+}
+func (f *pveFake) ListPCIDevices(ctx context.Context) ([]PCIDevice, error) { return nil, nil }
+
+// sortedVolumes is a debugging aid for failure messages.
+func (f *pveFake) sortedVolumes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for v := range f.volumes {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}

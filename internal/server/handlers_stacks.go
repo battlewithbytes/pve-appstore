@@ -24,7 +24,7 @@ func (s *Server) handleCreateStack(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineStackSvc.StartStack(req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -75,7 +75,7 @@ func (s *Server) handleStartStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engineStackSvc.StartStackContainer(id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started", "stack_id": id})
@@ -88,7 +88,7 @@ func (s *Server) handleStopStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engineStackSvc.StopStackContainer(id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped", "stack_id": id})
@@ -101,7 +101,7 @@ func (s *Server) handleRestartStack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engineStackSvc.RestartStackContainer(r.Context(), id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restarted", "stack_id": id})
@@ -116,7 +116,7 @@ func (s *Server) handleUninstallStack(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineStackSvc.UninstallStack(id)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -141,7 +141,7 @@ func (s *Server) handleEditStack(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineStackSvc.EditStack(stackID, req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 

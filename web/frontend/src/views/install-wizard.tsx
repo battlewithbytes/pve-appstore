@@ -317,7 +317,11 @@ export function InstallWizard({ app, onClose, replaceExisting, keepVolumes, exis
       }
       if (Object.keys(allEnv).length > 0) req.env_vars = allEnv
       if (cpuPin.trim()) req.cpu_pin = cpuPin.trim()
-      if (replaceExisting) req.replace_existing = true
+      if (replaceExisting) {
+        req.replace_existing = true
+        // The Test Install dialog the user confirmed states that the old container and its volumes are destroyed.
+        req.acknowledge_data_loss = true
+      }
       if (keepVolumes && keepVolumes.length > 0) req.keep_volumes = keepVolumes
       const job = await api.installApp(app.id, req as InstallRequest)
       window.location.hash = `#/job/${job.id}`
@@ -392,7 +396,7 @@ export function InstallWizard({ app, onClose, replaceExisting, keepVolumes, exis
           <>
             <SectionTitle>Mounts</SectionTitle>
             <div className="text-[11px] text-text-muted font-mono mb-2 border-l-2 border-primary/30 pl-2">
-              Managed volumes survive container recreation. Bind mounts reference existing host paths.
+              Managed volumes are deleted whenever the container is destroyed (uninstall, update, rebuild). Choose a host path to keep data outside the container.
             </div>
 
             {/* Managed volumes with toggle: PVE Volume vs Host Path */}

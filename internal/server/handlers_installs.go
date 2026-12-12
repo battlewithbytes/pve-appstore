@@ -41,7 +41,7 @@ func (s *Server) handleInstallApp(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, resp)
 			return
 		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -83,7 +83,7 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.engineInstallSvc.CancelJob(id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -198,7 +198,7 @@ func (s *Server) handleStartContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engineInstallSvc.StartContainer(id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "started", "install_id": id})
@@ -211,7 +211,7 @@ func (s *Server) handleStopContainer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.engineInstallSvc.StopContainer(id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "stopped", "install_id": id})
@@ -224,7 +224,7 @@ func (s *Server) handleRestartContainer(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err := s.engineInstallSvc.RestartContainer(r.Context(), id); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "restarted", "install_id": id})
@@ -285,7 +285,7 @@ func (s *Server) handleUninstall(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineInstallSvc.Uninstall(installID, keepVolumeNames, rawReq.DeleteBinds)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -301,7 +301,7 @@ func (s *Server) handlePurgeInstall(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.engineInstallSvc.PurgeInstall(installID); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -326,7 +326,7 @@ func (s *Server) handleReinstall(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineInstallSvc.Reinstall(installID, req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -351,7 +351,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineInstallSvc.Update(installID, req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -376,7 +376,7 @@ func (s *Server) handleEditInstall(w http.ResponseWriter, r *http.Request) {
 
 	job, err := s.engineInstallSvc.EditInstall(installID, req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
@@ -401,7 +401,7 @@ func (s *Server) handleReconfigure(w http.ResponseWriter, r *http.Request) {
 
 	inst, err := s.engineInstallSvc.ReconfigureInstall(installID, req)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeEngineError(w, err)
 		return
 	}
 
