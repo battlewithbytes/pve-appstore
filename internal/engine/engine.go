@@ -1534,6 +1534,11 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 	if req.CPUPin != nil {
 		job.CPUPin = *req.CPUPin
 	}
+	// onboot travels with the rebuild: the replacement is created with it and
+	// the install record takes it only when the rebuild commits.
+	if req.OnBoot != nil {
+		job.OnBoot = *req.OnBoot
+	}
 	if err := validateInputs(app, job.Inputs); err != nil {
 		return nil, err
 	}
@@ -1668,8 +1673,11 @@ func (e *Engine) ReconfigureInstall(installID string, req ReconfigureRequest) (*
 		}
 	}
 
-	// Update the install record
-	e.store.UpdateInstall(inst)
+	// Update the install record. The container was already changed above, so a
+	// failed save is reported rather than presented as success.
+	if err := e.store.UpdateInstall(inst); err != nil {
+		return nil, fmt.Errorf("container %d was reconfigured but the install record could not be saved: %w", inst.CTID, err)
+	}
 
 	return inst, nil
 }
@@ -2442,11 +2450,7 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	for i, app := range apps {
 		manifest := manifests[i]
 		for _, out := range manifest.Outputs {
-			value := out.Value
-			value = strings.ReplaceAll(value, "{{ip}}", ip)
-			for k, v := range app.Inputs {
-				value = strings.ReplaceAll(value, "{{"+k+"}}", v)
-			}
+			value := renderOutputTemplate(out.Value, ip, app.Inputs)
 			allOutputs[app.AppID+"."+out.Key] = value
 			if apps[i].Outputs == nil {
 				apps[i].Outputs = make(map[string]string)

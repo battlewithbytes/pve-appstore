@@ -4,7 +4,8 @@ import type { InstallDetail, AppDetail, MountPoint, EditRequest, ReconfigureRequ
 import { Center, BackLink, Badge, StatusDot, ResourceCard, InfoCard, InfoRow, FormInput } from '../components/ui'
 import { formatUptime, formatBytes, formatBytesShort } from '../lib/format'
 import { STATUS, POLL_INTERVAL } from '../lib/constants'
-import { copyToClipboard } from '../lib/clipboard'
+import { OutputRow } from '../components/output-row'
+import { isSecretOutput } from '../lib/outputs'
 import { TerminalModal } from '../components/terminal'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 
@@ -134,9 +135,8 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
           await api.reconfigure(detail.id, reconfReq)
           fetchDetail()
         } else {
-          // onboot is applied live even when other changes require a rebuild,
-          // so it survives the destroy/recreate (which reads it from the record).
-          if (req.onboot !== undefined) await api.reconfigure(detail.id, { onboot: req.onboot })
+          // onboot is part of the edit request: the server applies it to the
+          // replacement container, and saves it only if the rebuild succeeds.
           // The rebuild banner the user confirmed states that the old container is destroyed.
           const j = await api.editInstall(detail.id, { ...req, acknowledge_data_loss: true })
           window.location.hash = `#/job/${j.id}`
@@ -339,10 +339,13 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
         <div className="mt-4 bg-bg-card border border-border rounded-lg p-5">
           <h3 className="text-xs font-semibold text-text-muted mb-3 uppercase tracking-wider font-mono">Service URLs & Outputs</h3>
           {Object.entries(detail.outputs).map(([k, v]) => {
-            const resolved = detail.ip ? v.replace(/\{\{ip\}\}/g, detail.ip) : v
             const spec = appInfo?.outputs?.find(o => o.key === k)
-            const isSecret = !!spec?.secret || /pass(word|wd)?|secret|token|credential|api[_-]?key/i.test(k)
-            return <OutputRow key={k} label={spec?.label || k} value={resolved} secret={isSecret} />
+            // appInfo is null until loaded (or on failure): isSecretOutput masks then.
+            const secret = isSecretOutput(k, appInfo)
+            // Older installs may have stored URLs with a literal {{ip}}; fill it in
+            // for display only, and never inside a secret.
+            const shown = !secret && detail.ip ? v.replace(/\{\{ip\}\}/g, detail.ip) : v
+            return <OutputRow key={k} label={spec?.label || k} value={shown} secret={secret} />
           })}
         </div>
       )}
@@ -367,47 +370,6 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
 
       {showTerminal && (
         <TerminalModal installId={detail.id} onClose={() => setShowTerminal(false)} />
-      )}
-    </div>
-  )
-}
-
-// --- Output Row (with secret masking + copy) ---
-
-function OutputRow({ label, value, secret }: { label: string; value: string; secret: boolean }) {
-  const [revealed, setRevealed] = useState(false)
-  const [copied, setCopied] = useState(false)
-  // A blank value or a leftover {{...}} template means the value was never captured.
-  const unresolved = value === '' || /\{\{.*\}\}/.test(value)
-
-  const copy = () => {
-    copyToClipboard(value).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1200)
-    }).catch(() => {})
-  }
-
-  return (
-    <div className="flex items-center justify-between gap-3 py-2 border-b border-border last:border-0">
-      <span className="text-sm text-text-muted font-mono shrink-0">{label}</span>
-      {unresolved ? (
-        <span className="text-sm text-text-muted font-mono italic">not available</span>
-      ) : (
-        <div className="flex items-center gap-2 min-w-0">
-          <span className="text-sm text-text-primary font-mono truncate">
-            {secret && !revealed ? '••••••••••••' : value}
-          </span>
-          {secret && (
-            <button onClick={() => setRevealed(r => !r)} title={revealed ? 'Hide' : 'Show'}
-              className="text-xs font-mono text-primary bg-transparent border-none cursor-pointer hover:underline shrink-0">
-              {revealed ? 'hide' : 'show'}
-            </button>
-          )}
-          <button onClick={copy} title="Copy to clipboard"
-            className="text-xs font-mono text-text-muted bg-transparent border-none cursor-pointer hover:text-primary shrink-0">
-            {copied ? 'copied' : 'copy'}
-          </button>
-        </div>
       )}
     </div>
   )

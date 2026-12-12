@@ -7,23 +7,26 @@ export function copyToClipboard(text: string): Promise<void> {
     return navigator.clipboard.writeText(text)
   }
   return new Promise((resolve, reject) => {
+    const previous = document.activeElement as HTMLElement | null
+    const ta = document.createElement('textarea')
+    ta.value = text
+    // Keep it out of view and avoid scrolling the page on focus.
+    ta.style.position = 'fixed'
+    ta.style.top = '0'
+    ta.style.left = '0'
+    ta.style.opacity = '0'
+    ta.setAttribute('readonly', '')
     try {
-      const ta = document.createElement('textarea')
-      ta.value = text
-      // Keep it out of view and avoid scrolling the page on focus.
-      ta.style.position = 'fixed'
-      ta.style.top = '0'
-      ta.style.left = '0'
-      ta.style.opacity = '0'
-      ta.setAttribute('readonly', '')
       document.body.appendChild(ta)
       ta.select()
-      const ok = document.execCommand('copy')
-      document.body.removeChild(ta)
-      if (ok) resolve()
+      if (document.execCommand('copy')) resolve()
       else reject(new Error('copy command failed'))
     } catch (e) {
       reject(e)
+    } finally {
+      // The textarea may hold a secret: never leave it in the page.
+      ta.remove()
+      previous?.focus?.()
     }
   })
 }

@@ -95,3 +95,22 @@ def test_run_shell_passes_quiet_through() -> None:
     numeric_forwards = [m for m in h.log.infos if m.isdigit()]
     assert numeric_forwards == [], f"unexpected numeric forwards: {numeric_forwards[:3]}"
     assert result.stdout.splitlines()[-1] == "999"
+
+
+def test_quiet_bounds_a_single_huge_line() -> None:
+    app = _Harness()
+    code = "import sys; sys.stdout.write('x' * 2_000_000 + '\\n' + 'last line\\n')"
+    result = app._run([sys.executable, "-c", code], quiet=True)
+    out = result.stdout.splitlines()
+    assert out[-1] == "last line"
+    assert len(out[0]) < BaseApp._QUIET_LINE_CHARS + 100
+    assert out[0].endswith(f"...[{2_000_000 - BaseApp._QUIET_LINE_CHARS} more characters cut]")
+    assert len(result.stdout) < BaseApp._QUIET_TAIL_LINES * (BaseApp._QUIET_LINE_CHARS + 100)
+
+
+def test_quiet_keeps_exact_cap_line_and_unterminated_last_line() -> None:
+    app = _Harness()
+    cap = BaseApp._QUIET_LINE_CHARS
+    code = f"import sys; sys.stdout.write('a' * {cap} + '\\n' + 'b' * {cap})"
+    result = app._run([sys.executable, "-c", code], quiet=True)
+    assert result.stdout.splitlines() == ["a" * cap, "b" * cap]

@@ -816,6 +816,9 @@ class BaseApp(ABC):
     # tail-on-failure has real debugging value, but cap it so a multi-GB build
     # log doesn't sit in memory.
     _QUIET_TAIL_LINES = 200
+    # Longest line kept in quiet mode; the rest of a longer line is dropped, so
+    # the tail holds at most _QUIET_TAIL_LINES * _QUIET_LINE_CHARS characters.
+    _QUIET_LINE_CHARS = 4096
 
     def _run(self, cmd: list, check: bool = True, input_text: str = None,
              cwd: str = None, env: dict = None,
@@ -825,8 +828,9 @@ class BaseApp(ABC):
         Default behavior (quiet=False): stream every non-progress output line to
         self.log.info() for real-time visibility in the install log.
 
-        quiet=True: drain stdout into a bounded ring buffer (last 200 lines) and
-        only surface the tail on non-zero exit. Use for commands that emit
+        quiet=True: drain stdout into a bounded ring buffer (last 200 lines, each
+        cut to 4096 characters) and only surface the tail on non-zero exit. The
+        returned stdout is that tail, not the complete output. Use for commands that emit
         thousands of lines (compiles, big apt installs) where per-line forwarding
         deadlocks against host-side log back-pressure.
         """
@@ -862,8 +866,24 @@ class BaseApp(ABC):
             # against a slow host log writer, because we never write per-line.
             from collections import deque
             ring = deque(maxlen=self._QUIET_TAIL_LINES)
-            for line in proc.stdout:
-                ring.append(line.rstrip("\n"))
+            cap = self._QUIET_LINE_CHARS
+            while True:
+                # Bounded reads: a single huge line never sits in memory whole.
+                chunk = proc.stdout.readline(cap)
+                if not chunk:
+                    break
+                if chunk.endswith("\n") or len(chunk) < cap:
+                    ring.append(chunk.rstrip("\n"))
+                    continue
+                dropped = 0
+                while True:
+                    rest = proc.stdout.readline(cap)
+                    if not rest:
+                        break
+                    dropped += len(rest.rstrip("\n"))
+                    if rest.endswith("\n"):
+                        break
+                ring.append(f"{chunk} ...[{dropped} more characters cut]" if dropped else chunk)
             lines = list(ring)
             tail_note = f"(quiet mode: last {len(lines)} lines)"
         else:

@@ -952,7 +952,21 @@ func stepHealthcheck(ctx *installContext) error {
 
 // unresolvedPlaceholder matches any leftover {{...}} template token so it never
 // leaks to the UI when its source input/output was blank or undefined.
-var unresolvedPlaceholder = regexp.MustCompile(`\{\{[^}]*\}\}`)
+var unresolvedPlaceholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+
+// renderOutputTemplate fills the {{name}} placeholders of a manifest output
+// template in one pass: {{ip}}/{{IP}} become the container IP and {{key}} an
+// input value. A placeholder with no value becomes empty. Values are inserted
+// as-is and never scanned again, so a password such as "a{{b}}c" survives.
+func renderOutputTemplate(tmpl, ip string, inputs map[string]string) string {
+	return unresolvedPlaceholder.ReplaceAllStringFunc(tmpl, func(tok string) string {
+		name := tok[2 : len(tok)-2]
+		if name == "ip" || name == "IP" {
+			return ip
+		}
+		return inputs[name]
+	})
+}
 
 func stepCollectOutputs(ctx *installContext) error {
 	// Outputs the provision script emitted at runtime (@@APPLOG@@ level=output).
@@ -979,18 +993,13 @@ func stepCollectOutputs(ctx *installContext) error {
 			ctx.info("Output: %s = (from provision)", out.Label)
 			continue
 		}
-		value := out.Value
-		// Replace template variables (support both {{IP}} and {{ip}})
-		value = strings.ReplaceAll(value, "{{IP}}", ip)
-		value = strings.ReplaceAll(value, "{{ip}}", ip)
-		for k, v := range ctx.job.Inputs {
-			value = strings.ReplaceAll(value, "{{"+k+"}}", v)
-		}
-		// Strip any placeholder whose source was blank/undefined so the raw
-		// {{...}} token is never shown to the user.
-		value = unresolvedPlaceholder.ReplaceAllString(value, "")
+		value := renderOutputTemplate(out.Value, ip, ctx.job.Inputs)
 		outputs[out.Key] = value
-		ctx.info("Output: %s = %s", out.Label, value)
+		if out.Secret {
+			ctx.info("Output: %s = (secret, hidden)", out.Label)
+		} else {
+			ctx.info("Output: %s = %s", out.Label, value)
+		}
 	}
 	// Preserve runtime-only outputs that aren't declared in the manifest.
 	for k, v := range runtime {

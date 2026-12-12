@@ -6,6 +6,8 @@ import { formatUptime, formatBytes, formatBytesShort } from '../lib/format'
 import { STATUS, POLL_INTERVAL } from '../lib/constants'
 import { StackTerminalModal, StackLogViewerModal } from '../components/terminal'
 import { StackEditDialog } from './stacks'
+import { OutputRow } from '../components/output-row'
+import { isSecretOutput, useAppMetadata, MASK } from '../lib/outputs'
 
 export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: (cb: () => void) => void }) {
   const [detail, setDetail] = useState<StackDetail | null>(null)
@@ -15,6 +17,8 @@ export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: 
   const [showLogs, setShowLogs] = useState(false)
   const [showEditDialog, setShowEditDialog] = useState(false)
   const [editing, setEditing] = useState(false)
+  // Which stack outputs are secret comes from each member app's metadata.
+  const appMeta = useAppMetadata(detail?.apps.map(a => a.app_id) ?? [])
 
   const fetchDetail = useCallback(() =>
     api.stackDetail(id)
@@ -142,7 +146,7 @@ export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: 
             </span>
             <div className="text-xs font-mono text-text-muted truncate">
               {app.outputs && Object.entries(app.outputs).slice(0, 2).map(([k, v]) => (
-                <span key={k} className="mr-3">{k}: {v}</span>
+                <span key={k} className="mr-3">{k}: {isSecretOutput(k, appMeta[app.app_id]) ? MASK : v}</span>
               ))}
             </div>
           </div>
@@ -154,12 +158,17 @@ export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: 
         <div className="bg-bg-card border border-border rounded-lg p-5 mb-4">
           <h3 className="text-sm font-bold text-text-primary mb-3 font-mono">Outputs</h3>
           <div className="grid grid-cols-2 gap-2">
-            {detail.apps.map(app => app.outputs && Object.entries(app.outputs).map(([k, v]) => (
-              <div key={`${app.app_id}-${k}`} className="text-sm font-mono">
-                <span className="text-text-muted">{app.app_id}.{k}:</span>{' '}
-                {v.startsWith('http') ? <a href={v} target="_blank" rel="noreferrer" className="text-primary hover:underline">{v}</a> : <span className="text-text-primary">{v}</span>}
-              </div>
-            )))}
+            {detail.apps.map(app => app.outputs && Object.entries(app.outputs).map(([k, v]) => {
+              const secret = isSecretOutput(k, appMeta[app.app_id])
+              return !secret && v.startsWith('http')
+                ? (
+                  <div key={`${app.app_id}-${k}`} className="text-sm font-mono">
+                    <span className="text-text-muted">{app.app_id}.{k}:</span>{' '}
+                    <a href={v} target="_blank" rel="noreferrer" className="text-primary hover:underline">{v}</a>
+                  </div>
+                )
+                : <OutputRow key={`${app.app_id}-${k}`} label={`${app.app_id}.${k}`} value={v} secret={secret} />
+            }))}
           </div>
         </div>
       )}

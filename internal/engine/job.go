@@ -200,6 +200,10 @@ type EditRequest struct {
 	Devices  *[]DevicePassthrough `json:"devices,omitempty"` // nil=keep existing, non-nil=replace
 	CPUPin   *string              `json:"cpu_pin,omitempty"` // nil=keep existing, non-nil=replace
 
+	// OnBoot, when set, is applied to the replacement container and saved
+	// only if the rebuild succeeds; nil keeps the current setting.
+	OnBoot *bool `json:"onboot,omitempty"`
+
 	// AcknowledgeDataLoss confirms that an edit destroys the current
 	// container, including everything stored in its root filesystem.
 	AcknowledgeDataLoss bool `json:"acknowledge_data_loss,omitempty"`
