@@ -36,10 +36,13 @@ const StateReadVolumeIDs = "read_volume_ids"
 // StateSetupGPURuntime is the state for configuring GPU libraries inside the container.
 const StateSetupGPURuntime = "setup_gpu_runtime"
 
-var installSteps = []struct {
+// pipelineStep is one state of the install state machine.
+type pipelineStep struct {
 	state string
 	fn    func(ctx *installContext) error
-}{
+}
+
+var installSteps = []pipelineStep{
 	{StateValidateRequest, stepValidateRequest},
 	{StateValidateManifest, stepValidateManifest},
 	{StateValidatePlacement, stepValidatePlacement},
@@ -115,66 +118,8 @@ func (e *Engine) runInstall(bgCtx context.Context, job *Job) {
 
 	ctx.info("Starting install of %s (%s)", app.Name, app.ID)
 
-	// releaseCTIDLock ensures the CTID mutex is released if the pipeline
-	// exits between stepAllocateCTID and stepCreateContainer (cancel/panic).
-	releaseCTIDLock := func() {
-		if ctx.ctidLocked {
-			ctx.engine.ctidMu.Unlock()
-			ctx.ctidLocked = false
-		}
-	}
-
-	for _, step := range installSteps {
-		// Check for cancellation between steps
-		select {
-		case <-bgCtx.Done():
-			releaseCTIDLock()
-			ctx.warn("Job cancelled by user")
-			e.cleanupCancelledJob(ctx)
-			return
-		default:
-		}
-
-		ctx.transition(step.state)
-
-		if err := step.fn(ctx); err != nil {
-			releaseCTIDLock()
-			// Check if the error was due to cancellation
-			if bgCtx.Err() != nil {
-				ctx.warn("Job cancelled by user during %s", step.state)
-				e.cleanupCancelledJob(ctx)
-				return
-			}
-			ctx.log("error", "Failed at %s: %v", step.state, err)
-			ctx.job.State = StateFailed
-			ctx.job.Error = fmt.Sprintf("%s: %v", step.state, err)
-			now := time.Now()
-			ctx.job.UpdatedAt = now
-			ctx.job.CompletedAt = &now
-			e.store.UpdateJob(ctx.job)
-			// Destroy the container if one was created
-			if ctx.job.CTID > 0 {
-				ctx.info("Cleaning up container %d after failure...", ctx.job.CTID)
-				cleanCtx := context.Background()
-				_ = e.cm.Stop(cleanCtx, ctx.job.CTID)
-				var destroyErr error
-				for attempt := 0; attempt < 5; attempt++ {
-					if attempt > 0 {
-						time.Sleep(3 * time.Second)
-					}
-					destroyErr = e.cm.Destroy(cleanCtx, ctx.job.CTID)
-					if destroyErr == nil || isContainerGone(destroyErr) {
-						ctx.info("Container %d destroyed", ctx.job.CTID)
-						destroyErr = nil
-						break
-					}
-				}
-				if destroyErr != nil {
-					ctx.warn("Failed to destroy container %d after retries: %v", ctx.job.CTID, destroyErr)
-				}
-			}
-			return
-		}
+	if !e.runPipeline(ctx, installSteps) {
+		return
 	}
 
 	// Success
@@ -238,6 +183,10 @@ func stepValidateRequest(ctx *installContext) error {
 			ctx.info("Adjusting cores from %d to %d to match CPU pin %q", ctx.job.Cores, pinCount, ctx.job.CPUPin)
 			ctx.job.Cores = pinCount
 		}
+	}
+
+	if err := validateCommonInputs(ctx.job.Hostname, ctx.job.Bridge, ctx.job.IPAddress, ctx.job.MACAddress, ctx.job.EnvVars, ctx.job.Devices); err != nil {
+		return err
 	}
 
 	ctx.info("Request validated for app %s", ctx.job.AppID)
@@ -396,6 +345,11 @@ func stepValidateManifest(ctx *installContext) error {
 	if err := ctx.manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation: %w", err)
 	}
+	// Checked again when the container is configured; checking here keeps a
+	// rebuild from destroying the old container for a recipe that cannot work.
+	if err := ValidateExtraConfig(ctx.manifest.LXC.ExtraConfig); err != nil {
+		return fmt.Errorf("extra LXC config: %w", err)
+	}
 	ctx.info("Manifest validated: %s v%s", ctx.manifest.Name, ctx.manifest.Version)
 	return nil
 }
@@ -421,7 +375,10 @@ func stepValidatePlacement(ctx *installContext) error {
 
 	// Verify bridge exists on the host
 	bridges, err := ctx.engine.cm.ListBridges(ctx.ctx)
-	if err == nil {
+	if err != nil {
+		return fmt.Errorf("cannot verify bridge %q: %w", ctx.job.Bridge, err)
+	}
+	{
 		found := false
 		for _, b := range bridges {
 			if b.Name == ctx.job.Bridge {
@@ -526,7 +483,13 @@ func stepCreateContainer(ctx *installContext) error {
 	ctx.info("Creating container %d (template=%s, %d cores, %d MB, %d GB)",
 		opts.CTID, template, opts.Cores, opts.MemoryMB, opts.RootFSSize)
 
-	if err := ctx.engine.cm.Create(ctx.ctx, opts); err != nil {
+	// Create is not cancellable: a cancelled request can still leave Proxmox
+	// creating the container, and then nobody would know this job owns it.
+	if err := ctx.engine.cm.Create(context.WithoutCancel(ctx.ctx), opts); err != nil {
+		ctx.warn("Creating CT %d failed; Proxmox may have left a partial container. It will not be destroyed automatically.", opts.CTID)
+		return err
+	}
+	if err := ctx.recordCreated(opts.CTID); err != nil {
 		return err
 	}
 
@@ -1019,36 +982,8 @@ func stepCollectOutputs(ctx *installContext) error {
 // cleanupCancelledJob handles cleanup when a job is cancelled.
 // If a container was allocated, attempt to stop and destroy it.
 func (e *Engine) cleanupCancelledJob(ctx *installContext) {
-	ctx.job.State = StateCancelled
-	ctx.job.Error = "cancelled by user"
-	now := time.Now()
-	ctx.job.UpdatedAt = now
-	ctx.job.CompletedAt = &now
-	e.store.UpdateJob(ctx.job)
-
-	// If a CTID was allocated, try to clean up the container
-	if ctx.job.CTID > 0 {
-		ctx.info("Cleaning up container %d...", ctx.job.CTID)
-		cleanCtx := context.Background() // fresh context since the job context is cancelled
-		// Try stop first, ignore errors (may not be running)
-		_ = e.cm.Stop(cleanCtx, ctx.job.CTID)
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(3 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(cleanCtx, ctx.job.CTID)
-			if destroyErr == nil || isContainerGone(destroyErr) {
-				ctx.info("Container %d destroyed", ctx.job.CTID)
-				destroyErr = nil
-				break
-			}
-		}
-		if destroyErr != nil {
-			ctx.warn("Failed to destroy container %d during cancel cleanup: %v", ctx.job.CTID, destroyErr)
-		}
-	}
-
+	ctx.finish(StateCancelled, "cancelled by user")
+	e.destroyOwnedCT(ctx)
 	ctx.info("Job cancelled and cleaned up")
 }
 

@@ -312,6 +312,7 @@ export interface InstallRequest {
   cpu_pin?: string;
   replace_existing?: boolean;
   keep_volumes?: string[];
+  acknowledge_data_loss?: boolean;
 }
 
 export interface EditRequest {
@@ -322,6 +323,7 @@ export interface EditRequest {
   inputs?: Record<string, string>;
   devices?: DevicePassthrough[] | null;
   cpu_pin?: string | null;
+  acknowledge_data_loss?: boolean;
 }
 
 export interface ReconfigureRequest {

@@ -140,12 +140,13 @@ func (e *Engine) StartStack(req StackCreateRequest) (*Job, error) {
 				volType = "volume"
 			}
 			mp := MountPoint{
-				Index:     mpIndex,
-				Name:      m.ID + "-" + vol.Name,
-				Type:      volType,
-				MountPath: vol.MountPath,
-				SizeGB:    vol.SizeGB,
-				ReadOnly:  vol.ReadOnly,
+				Index:          mpIndex,
+				Name:           m.ID + "-" + vol.Name,
+				Type:           volType,
+				MountPath:      vol.MountPath,
+				SizeGB:         vol.SizeGB,
+				ReadOnly:       vol.ReadOnly,
+				SharedHostPath: vol.SharedHostPath,
 			}
 			if volType == "volume" {
 				if hp, ok := req.BindMounts[m.ID+"-"+vol.Name]; ok && hp != "" {
@@ -400,59 +401,26 @@ func (e *Engine) runStackInstall(bgCtx context.Context, job *Job, stackID, osTem
 		Tags:         buildTags("appstore;stack;managed", job.ExtraTags),
 	}
 
-	// Add mount points — bind mounts applied post-creation via pct set
-	// (Proxmox API restricts "mount point type bind" to root@pam only)
-	var bindMounts []MountPointOption
-	for _, mp := range job.MountPoints {
-		mpStorage := mp.Storage
-		if mpStorage == "" {
-			mpStorage = job.Storage
-		}
-		opt := MountPointOption{
-			Index:     mp.Index,
-			Type:      mp.Type,
-			MountPath: mp.MountPath,
-			Storage:   mpStorage,
-			SizeGB:    mp.SizeGB,
-			VolumeID:  mp.VolumeID,
-			HostPath:  mp.HostPath,
-			ReadOnly:  mp.ReadOnly,
-		}
-		if mp.Type == "bind" {
-			bindMounts = append(bindMounts, opt)
-		} else {
-			opts.MountPoints = append(opts.MountPoints, opt)
-		}
-	}
+	// Bind mounts are applied after creation (see stackMountOptions).
+	createMounts, bindMounts := stackMountOptions(job)
+	opts.MountPoints = createMounts
 
 	ctx.info("Creating container %d (template=%s, %d cores, %d MB, %d GB)", ctid, template, opts.Cores, opts.MemoryMB, opts.RootFSSize)
-	if err := e.cm.Create(bgCtx, opts); err != nil {
+	if err := e.cm.Create(context.WithoutCancel(bgCtx), opts); err != nil {
 		e.ctidMu.Unlock()
+		ctx.warn("Creating CT %d failed; Proxmox may have left a partial container. It will not be destroyed automatically.", ctid)
 		ctx.failJob("create_container: %v", err)
 		return
 	}
 	e.ctidMu.Unlock()
-
-	// Apply bind mounts post-creation via pct set (requires sudo/nsenter)
-	for _, bm := range bindMounts {
-		ctx.info("Bind mount mp%d: %s → %s", bm.Index, bm.HostPath, bm.MountPath)
-		// Ensure host path exists before mounting (LXC pre-start hook fails otherwise)
-		if err := pct.Mkdir(bm.HostPath); err != nil {
-			ctx.failJob("bind mount mp%d: mkdir %s: %v", bm.Index, bm.HostPath, err)
-			return
-		}
-		if err := e.cm.MountHostPath(ctid, bm.Index, bm.HostPath, bm.MountPath, bm.ReadOnly); err != nil {
-			ctx.failJob("bind mount mp%d (%s): %v", bm.Index, bm.HostPath, err)
-			return
-		}
+	if err := ctx.recordCreated(ctid); err != nil {
+		ctx.failJob("create_container: %v", err)
+		return
 	}
 
-	// For unprivileged containers, chown bind mount host paths
-	if job.Unprivileged && len(bindMounts) > 0 {
-		if err := chownBindMountsForUnprivileged(bindMounts, ctx.info, ctx.warn); err != nil {
-			ctx.failJob("chown bind mounts: %v", err)
-			return
-		}
+	if err := e.applyBindMounts(ctid, job.Unprivileged, bindMounts, ctx.info, ctx.warn); err != nil {
+		ctx.failJob("%v", err)
+		return
 	}
 
 	ctx.info("Container %d created", ctid)
@@ -799,24 +767,8 @@ func (e *Engine) runStackInstall(bgCtx context.Context, job *Job, stackID, osTem
 func (ctx *installContext) failJob(format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	ctx.log("error", "Failed: %s", msg)
-	ctx.job.State = StateFailed
-	ctx.job.Error = msg
-	now := time.Now()
-	ctx.job.UpdatedAt = now
-	ctx.job.CompletedAt = &now
-	ctx.engine.store.UpdateJob(ctx.job)
-	// Destroy the container if one was created
-	if ctx.job.CTID > 0 {
-		ctx.info("Cleaning up container %d after failure...", ctx.job.CTID)
-		cleanCtx := context.Background()
-		_ = ctx.engine.cm.Stop(cleanCtx, ctx.job.CTID)
-		time.Sleep(2 * time.Second)
-		if dErr := ctx.engine.cm.Destroy(cleanCtx, ctx.job.CTID); dErr != nil {
-			ctx.warn("Failed to destroy container %d: %v", ctx.job.CTID, dErr)
-		} else {
-			ctx.info("Container %d destroyed", ctx.job.CTID)
-		}
-	}
+	ctx.finish(StateFailed, msg)
+	ctx.engine.destroyOwnedCT(ctx)
 }
 
 // mergeAllPermissions computes the union of all apps' permission specs.
@@ -850,4 +802,56 @@ func mergeAllPermissions(manifests []*catalog.AppManifest) catalog.PermissionsSp
 	}
 
 	return merged
+}
+
+// Host-side operations used for bind mounts; variables so tests can stay off the host.
+var (
+	hostMkdir       = pct.Mkdir
+	chownBindMounts = chownBindMountsForUnprivileged
+)
+
+// stackMountOptions splits a stack's mount points into those passed to the
+// Proxmox create call and bind mounts, which the API only accepts from
+// root@pam and are therefore applied afterwards by applyBindMounts.
+func stackMountOptions(job *Job) (create, binds []MountPointOption) {
+	for _, mp := range job.MountPoints {
+		storage := mp.Storage
+		if storage == "" {
+			storage = job.Storage
+		}
+		opt := MountPointOption{
+			Index: mp.Index, Type: mp.Type, MountPath: mp.MountPath,
+			Storage: storage, SizeGB: mp.SizeGB, VolumeID: mp.VolumeID,
+			HostPath: mp.HostPath, ReadOnly: mp.ReadOnly,
+			// Shared host paths keep their ownership; see chownBindMountsForUnprivileged.
+			SharedHostPath: mp.SharedHostPath,
+		}
+		if mp.Type == "bind" {
+			binds = append(binds, opt)
+		} else {
+			create = append(create, opt)
+		}
+	}
+	return create, binds
+}
+
+// applyBindMounts creates each host path, mounts it into ctid and, for an
+// unprivileged container, sets its ownership.
+func (e *Engine) applyBindMounts(ctid int, unprivileged bool, binds []MountPointOption, info, warn func(string, ...interface{})) error {
+	for _, bm := range binds {
+		info("Bind mount mp%d: %s → %s", bm.Index, bm.HostPath, bm.MountPath)
+		// The LXC pre-start hook fails if the host path does not exist.
+		if err := hostMkdir(bm.HostPath); err != nil {
+			return fmt.Errorf("bind mount mp%d: mkdir %s: %w", bm.Index, bm.HostPath, err)
+		}
+		if err := e.cm.MountHostPath(ctid, bm.Index, bm.HostPath, bm.MountPath, bm.ReadOnly); err != nil {
+			return fmt.Errorf("bind mount mp%d (%s): %w", bm.Index, bm.HostPath, err)
+		}
+	}
+	if unprivileged && len(binds) > 0 {
+		if err := chownBindMounts(binds, info, warn); err != nil {
+			return fmt.Errorf("chown bind mounts: %w", err)
+		}
+	}
+	return nil
 }

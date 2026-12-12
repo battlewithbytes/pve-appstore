@@ -232,6 +232,19 @@ func (c *Client) GetConfig(ctx context.Context, ctid int) (map[string]interface{
 	return config, nil
 }
 
+// GetConfigCurrent returns the container's applied configuration (current=1),
+// without pending changes overlaid. GetConfig returns the pending view, which
+// hides a key whose deletion is still pending even though destroying the
+// container would still act on it.
+func (c *Client) GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error) {
+	path := fmt.Sprintf("/nodes/%s/lxc/%d/config", c.node, ctid)
+	var config map[string]interface{}
+	if err := c.doRequest(ctx, "GET", path, url.Values{"current": {"1"}}, &config); err != nil {
+		return nil, fmt.Errorf("getting current config of container %d: %w", ctid, err)
+	}
+	return config, nil
+}
+
 // DetachMountPoints removes mount point entries from container config without destroying volumes.
 func (c *Client) DetachMountPoints(ctx context.Context, ctid int, indexes []int) error {
 	path := fmt.Sprintf("/nodes/%s/lxc/%d/config", c.node, ctid)

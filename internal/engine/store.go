@@ -167,6 +167,11 @@ func (s *Store) migrate() error {
 		"ALTER TABLE installs ADD COLUMN app_source TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE jobs ADD COLUMN cpu_pin TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE installs ADD COLUMN cpu_pin TEXT NOT NULL DEFAULT ''",
+		// created_ctid: container this job created (-1 = unknown, for rows written
+		// before ownership was tracked; 0 = none created yet).
+		"ALTER TABLE jobs ADD COLUMN created_ctid INTEGER NOT NULL DEFAULT -1",
+		// install_id: the install a rebuild/uninstall job acts on (for restart recovery).
+		"ALTER TABLE jobs ADD COLUMN install_id TEXT NOT NULL DEFAULT ''",
 	}
 	for _, stmt := range alterStmts {
 		s.db.Exec(stmt) // ignore "duplicate column" errors
@@ -193,8 +198,8 @@ func (s *Store) CreateJob(job *Job) error {
 	}
 
 	_, err := s.db.Exec(`
-		INSERT INTO jobs (id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO jobs (id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at, created_ctid, install_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Type, job.State, job.AppID, job.AppName, job.CTID,
 		job.Node, job.Pool, job.Storage, job.Bridge,
 		job.Cores, job.MemoryMB, job.DiskGB,
@@ -202,6 +207,7 @@ func (s *Store) CreateJob(job *Job) error {
 		string(inputsJSON), string(outputsJSON), string(mountsJSON),
 		string(devicesJSON), string(envVarsJSON), job.StackID, job.AppSource, job.CPUPin, job.Error,
 		job.CreatedAt.Format(time.RFC3339), job.UpdatedAt.Format(time.RFC3339),
+		job.CreatedCTID, job.InstallID,
 	)
 	return err
 }
@@ -213,8 +219,17 @@ func boolToInt(b bool) int {
 	return 0
 }
 
+// execer is satisfied by *sql.DB and *sql.Tx so writes can join a transaction.
+type execer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
 // UpdateJob updates a job's mutable fields.
 func (s *Store) UpdateJob(job *Job) error {
+	return updateJob(s.db, job)
+}
+
+func updateJob(db execer, job *Job) error {
 	inputsJSON, _ := json.Marshal(job.Inputs)
 	outputsJSON, _ := json.Marshal(job.Outputs)
 	mountsJSON, _ := json.Marshal(job.MountPoints)
@@ -235,10 +250,10 @@ func (s *Store) UpdateJob(job *Job) error {
 		completedAt = job.CompletedAt.Format(time.RFC3339)
 	}
 
-	_, err := s.db.Exec(`
-		UPDATE jobs SET state=?, ctid=?, hostname=?, ip_address=?, mac_address=?, onboot=?, unprivileged=?, inputs_json=?, outputs_json=?, mounts_json=?, devices_json=?, env_vars_json=?, cpu_pin=?, error=?, updated_at=?, completed_at=?
+	_, err := db.Exec(`
+		UPDATE jobs SET state=?, ctid=?, created_ctid=?, hostname=?, ip_address=?, mac_address=?, onboot=?, unprivileged=?, inputs_json=?, outputs_json=?, mounts_json=?, devices_json=?, env_vars_json=?, cpu_pin=?, error=?, updated_at=?, completed_at=?
 		WHERE id=?`,
-		job.State, job.CTID,
+		job.State, job.CTID, job.CreatedCTID,
 		job.Hostname, job.IPAddress, job.MACAddress, boolToInt(job.OnBoot), boolToInt(job.Unprivileged),
 		string(inputsJSON), string(outputsJSON), string(mountsJSON),
 		string(devicesJSON), string(envVarsJSON), job.CPUPin, job.Error,
@@ -250,13 +265,13 @@ func (s *Store) UpdateJob(job *Job) error {
 
 // GetJob retrieves a job by ID.
 func (s *Store) GetJob(id string) (*Job, error) {
-	row := s.db.QueryRow(`SELECT id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at, completed_at FROM jobs WHERE id=?`, id)
+	row := s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE id=?`, id)
 	return scanJob(row)
 }
 
 // ListJobs returns all jobs, most recent first.
 func (s *Store) ListJobs() ([]*Job, error) {
-	rows, err := s.db.Query(`SELECT id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at, completed_at FROM jobs ORDER BY created_at DESC`)
+	rows, err := s.db.Query(`SELECT ` + jobColumns + ` FROM jobs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -366,6 +381,32 @@ func (s *Store) CreateInstall(inst *Install) error {
 
 // UpdateInstall updates an install record (used for volume preservation and reinstall).
 func (s *Store) UpdateInstall(inst *Install) error {
+	return updateInstall(s.db, inst)
+}
+
+// CommitJobAndInstall records a job's terminal result and the install record it
+// produced in one transaction, so a job never reports success while the install
+// still describes the old container (or the other way round).
+func (s *Store) CommitJobAndInstall(job *Job, inst *Install) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	if err := updateJob(tx, job); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving job: %w", err)
+	}
+	if err := updateInstall(tx, inst); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving install: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+func updateInstall(db execer, inst *Install) error {
 	outputsJSON, _ := json.Marshal(inst.Outputs)
 	mountsJSON, _ := json.Marshal(inst.MountPoints)
 	if inst.MountPoints == nil {
@@ -383,14 +424,20 @@ func (s *Store) UpdateInstall(inst *Install) error {
 	if inst.EnvVars == nil {
 		envVarsJSON = []byte("{}")
 	}
-	_, err := s.db.Exec(`UPDATE installs SET ctid=?, status=?, mounts_json=?, outputs_json=?, storage=?, bridge=?, cores=?, memory_mb=?, disk_gb=?, hostname=?, ip_address=?, mac_address=?, onboot=?, unprivileged=?, inputs_json=?, devices_json=?, env_vars_json=?, cpu_pin=? WHERE id=?`,
-		inst.CTID, inst.Status, string(mountsJSON), string(outputsJSON),
+	res, err := db.Exec(`UPDATE installs SET ctid=?, status=?, app_version=?, app_source=?, mounts_json=?, outputs_json=?, storage=?, bridge=?, cores=?, memory_mb=?, disk_gb=?, hostname=?, ip_address=?, mac_address=?, onboot=?, unprivileged=?, inputs_json=?, devices_json=?, env_vars_json=?, cpu_pin=? WHERE id=?`,
+		inst.CTID, inst.Status, inst.AppVersion, inst.AppSource, string(mountsJSON), string(outputsJSON),
 		inst.Storage, inst.Bridge, inst.Cores, inst.MemoryMB, inst.DiskGB,
 		inst.Hostname, inst.IPAddress, inst.MACAddress, boolToInt(inst.OnBoot), boolToInt(inst.Unprivileged),
 		string(inputsJSON), string(devicesJSON), string(envVarsJSON), inst.CPUPin,
 		inst.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("install %q not found", inst.ID)
+	}
+	return nil
 }
 
 // UpdateInstallStatus updates only the status of an install record.
@@ -488,8 +535,20 @@ func scanInstallRows(rows *sql.Rows) (*Install, error) {
 	return &inst, nil
 }
 
+// jobColumns lists the job columns in the order scanJobFrom reads them.
+const jobColumns = "id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at, completed_at, created_ctid, install_id"
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
 // scanJob scans a single job from a QueryRow result.
-func scanJob(row *sql.Row) (*Job, error) {
+func scanJob(row *sql.Row) (*Job, error) { return scanJobFrom(row) }
+
+// scanJobRow scans a single job from a Rows iterator.
+func scanJobRow(rows *sql.Rows) (*Job, error) { return scanJobFrom(rows) }
+
+func scanJobFrom(row rowScanner) (*Job, error) {
 	var job Job
 	var inputsJSON, outputsJSON, mountsJSON, devicesJSON, envVarsJSON, createdAt, updatedAt, completedAt string
 	var onboot, unprivileged int
@@ -500,6 +559,7 @@ func scanJob(row *sql.Row) (*Job, error) {
 		&job.Hostname, &job.IPAddress, &job.MACAddress, &onboot, &unprivileged,
 		&inputsJSON, &outputsJSON, &mountsJSON, &devicesJSON, &envVarsJSON,
 		&job.StackID, &job.AppSource, &job.CPUPin, &job.Error, &createdAt, &updatedAt, &completedAt,
+		&job.CreatedCTID, &job.InstallID,
 	)
 	if err != nil {
 		return nil, err
@@ -535,7 +595,7 @@ func scanJob(row *sql.Row) (*Job, error) {
 
 // HasActiveJobForApp returns a non-terminal install job for the given app, if any.
 func (s *Store) HasActiveJobForApp(appID string) (*Job, bool) {
-	row := s.db.QueryRow(`SELECT id, type, state, app_id, app_name, ctid, node, pool, storage, bridge, cores, memory_mb, disk_gb, hostname, ip_address, mac_address, onboot, unprivileged, inputs_json, outputs_json, mounts_json, devices_json, env_vars_json, stack_id, app_source, cpu_pin, error, created_at, updated_at, completed_at FROM jobs WHERE app_id=? AND type='install' AND state NOT IN ('completed','failed','cancelled') ORDER BY created_at DESC LIMIT 1`, appID)
+	row := s.db.QueryRow(`SELECT `+jobColumns+` FROM jobs WHERE app_id=? AND type='install' AND state NOT IN ('completed','failed','cancelled') ORDER BY created_at DESC LIMIT 1`, appID)
 	job, err := scanJob(row)
 	if err != nil {
 		return nil, false
@@ -564,28 +624,28 @@ func (s *Store) HasActiveInstallForApp(appID string) (*Install, bool) {
 	return inst, true
 }
 
-// OrphanedJob holds info about a job that was running when the service restarted.
-type OrphanedJob struct {
-	ID   string
-	CTID int
-}
-
-// RecoverOrphanedJobs marks all non-terminal jobs as failed on startup.
-// Returns the orphaned jobs (with CTIDs) so the engine can clean up containers.
-func (s *Store) RecoverOrphanedJobs() ([]OrphanedJob, error) {
+// RecoverOrphanedJobs marks all non-terminal jobs as failed on startup and
+// returns them (as they were before being marked) so the engine can reconcile
+// containers and install records.
+func (s *Store) RecoverOrphanedJobs() ([]*Job, error) {
 	now := time.Now().Format(time.RFC3339)
 
-	// Find orphaned job IDs and CTIDs first
-	rows, err := s.db.Query(`SELECT id, ctid FROM jobs WHERE state NOT IN ('completed','failed','cancelled')`)
+	rows, err := s.db.Query(`SELECT ` + jobColumns + ` FROM jobs WHERE state NOT IN ('completed','failed','cancelled')`)
 	if err != nil {
 		return nil, err
 	}
-	var orphans []OrphanedJob
+	var orphans []*Job
 	for rows.Next() {
-		var o OrphanedJob
-		if err := rows.Scan(&o.ID, &o.CTID); err == nil {
-			orphans = append(orphans, o)
+		job, err := scanJobRow(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("reading orphaned job: %w", err)
 		}
+		orphans = append(orphans, job)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 
@@ -629,51 +689,6 @@ func (s *Store) ClearTerminalJobs() (int64, error) {
 	return res.RowsAffected()
 }
 
-// scanJobRow scans a single job from a Rows iterator.
-func scanJobRow(rows *sql.Rows) (*Job, error) {
-	var job Job
-	var inputsJSON, outputsJSON, mountsJSON, devicesJSON, envVarsJSON, createdAt, updatedAt, completedAt string
-	var onboot, unprivileged int
-
-	err := rows.Scan(&job.ID, &job.Type, &job.State, &job.AppID, &job.AppName,
-		&job.CTID, &job.Node, &job.Pool, &job.Storage, &job.Bridge,
-		&job.Cores, &job.MemoryMB, &job.DiskGB,
-		&job.Hostname, &job.IPAddress, &job.MACAddress, &onboot, &unprivileged,
-		&inputsJSON, &outputsJSON, &mountsJSON, &devicesJSON, &envVarsJSON,
-		&job.StackID, &job.AppSource, &job.CPUPin, &job.Error, &createdAt, &updatedAt, &completedAt,
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	job.OnBoot = onboot != 0
-	job.Unprivileged = unprivileged != 0
-	json.Unmarshal([]byte(inputsJSON), &job.Inputs)
-	json.Unmarshal([]byte(outputsJSON), &job.Outputs)
-	json.Unmarshal([]byte(mountsJSON), &job.MountPoints)
-	json.Unmarshal([]byte(devicesJSON), &job.Devices)
-	json.Unmarshal([]byte(envVarsJSON), &job.EnvVars)
-	if t, err := time.Parse(time.RFC3339, createdAt); err != nil {
-		log.Printf("[store] warning: invalid timestamp %q: %v", createdAt, err)
-	} else {
-		job.CreatedAt = t
-	}
-	if t, err := time.Parse(time.RFC3339, updatedAt); err != nil {
-		log.Printf("[store] warning: invalid timestamp %q: %v", updatedAt, err)
-	} else {
-		job.UpdatedAt = t
-	}
-	if completedAt != "" {
-		if t, err := time.Parse(time.RFC3339, completedAt); err != nil {
-			log.Printf("[store] warning: invalid timestamp %q: %v", completedAt, err)
-		} else {
-			job.CompletedAt = &t
-		}
-	}
-
-	return &job, nil
-}
-
 // --- Stack CRUD ---
 
 // CreateStack inserts a new stack record.
@@ -705,6 +720,10 @@ func (s *Store) CreateStack(stack *Stack) error {
 
 // UpdateStack updates a stack record.
 func (s *Store) UpdateStack(stack *Stack) error {
+	return updateStack(s.db, stack)
+}
+
+func updateStack(db execer, stack *Stack) error {
 	appsJSON, _ := json.Marshal(stack.Apps)
 	mountsJSON, _ := json.Marshal(stack.MountPoints)
 	if stack.MountPoints == nil {
@@ -719,11 +738,38 @@ func (s *Store) UpdateStack(stack *Stack) error {
 		envVarsJSON = []byte("{}")
 	}
 
-	_, err := s.db.Exec(`UPDATE stacks SET ctid=?, status=?, apps_json=?, mounts_json=?, devices_json=?, env_vars_json=? WHERE id=?`,
-		stack.CTID, stack.Status, string(appsJSON), string(mountsJSON),
+	res, err := db.Exec(`UPDATE stacks SET ctid=?, status=?, bridge=?, cores=?, memory_mb=?, disk_gb=?, apps_json=?, mounts_json=?, devices_json=?, env_vars_json=? WHERE id=?`,
+		stack.CTID, stack.Status, stack.Bridge, stack.Cores, stack.MemoryMB, stack.DiskGB,
+		string(appsJSON), string(mountsJSON),
 		string(devicesJSON), string(envVarsJSON), stack.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("stack %q not found", stack.ID)
+	}
+	return nil
+}
+
+// CommitJobAndStack is CommitJobAndInstall for stacks.
+func (s *Store) CommitJobAndStack(job *Job, stack *Stack) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	if err := updateJob(tx, job); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving job: %w", err)
+	}
+	if err := updateStack(tx, stack); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving stack: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }
 
 // GetStack retrieves a single stack by ID.

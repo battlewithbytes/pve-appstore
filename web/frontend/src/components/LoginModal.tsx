@@ -56,20 +56,6 @@ export function TestInstallModal({ app, ctid, onConfirm, onClose }: { app: AppDe
   const bindVolumes = (app.volumes || []).filter(v => v.type === 'bind')
   const managedVolumes = (app.volumes || []).filter(v => (v.type || 'volume') === 'volume')
 
-  const [kept, setKept] = useState<Record<string, boolean>>(() => {
-    const init: Record<string, boolean> = {}
-    for (const v of managedVolumes) init[v.name] = true
-    return init
-  })
-  const toggleVolume = (name: string) => setKept(prev => ({ ...prev, [name]: !prev[name] }))
-  const allChecked = managedVolumes.every(v => kept[v.name])
-  const noneChecked = managedVolumes.every(v => !kept[v.name])
-  const toggleAll = () => {
-    const newVal = !allChecked
-    const next: Record<string, boolean> = {}
-    for (const v of managedVolumes) next[v.name] = newVal
-    setKept(next)
-  }
 
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[200]" onClick={onClose} role="dialog" aria-modal="true" aria-labelledby="modal-title-test-install">
@@ -91,39 +77,13 @@ export function TestInstallModal({ app, ctid, onConfirm, onClose }: { app: AppDe
           </div>
 
           {managedVolumes.length > 0 && (
-            <div className="p-3 rounded-lg border border-border">
-              <div className="flex items-center justify-between mb-2">
-                <div className="text-sm font-semibold text-text-primary">Managed volumes</div>
-                <button onClick={toggleAll} className="text-xs text-text-muted hover:text-text-secondary cursor-pointer bg-transparent border-none font-mono">
-                  {allChecked ? 'Uncheck all' : 'Check all'}
-                </button>
-              </div>
-              <div className="space-y-1.5">
-                {managedVolumes.map(v => (
-                  <label key={v.name} className="flex items-center gap-2.5 p-2 rounded-lg cursor-pointer hover:bg-bg-secondary/50 transition-colors">
-                    <input
-                      type="checkbox"
-                      checked={!!kept[v.name]}
-                      onChange={() => toggleVolume(v.name)}
-                      className="w-4 h-4 accent-primary cursor-pointer"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-mono text-text-primary">{v.name}</span>
-                        <span className="text-xs text-text-muted font-mono">{v.mount_path}</span>
-                      </div>
-                      {v.description && <div className="text-xs text-text-muted mt-0.5">{v.description}</div>}
-                    </div>
-                    <span className={`text-xs font-mono px-1.5 py-0.5 rounded ${kept[v.name] ? 'text-primary bg-primary/10' : 'text-red-400 bg-red-500/10'}`}>
-                      {kept[v.name] ? 'keep' : 'wipe'}
-                    </span>
-                  </label>
-                ))}
-              </div>
-              <div className="text-xs text-text-muted mt-2">
-                {noneChecked
-                  ? 'All volumes will be destroyed and recreated fresh — verifies a clean first-time install.'
-                  : 'Checked volumes will be reattached to the new container. Unchecked volumes will be destroyed and recreated.'}
+            <div className="flex items-start gap-3 p-3 rounded-lg bg-red-500/5 border border-red-500/20">
+              <span className="text-red-400 text-lg mt-0.5">&#10005;</span>
+              <div>
+                <div className="text-sm font-semibold text-red-400 mb-0.5">Can't replace yet</div>
+                <div className="text-xs text-text-muted" role="alert">
+                  This install has managed volumes ({managedVolumes.map(v => v.name).join(', ')}). Proxmox deletes them when the container is destroyed, so replacing it is refused to protect that data. Uninstall it first if the data can go.
+                </div>
               </div>
             </div>
           )}
@@ -149,7 +109,7 @@ export function TestInstallModal({ app, ctid, onConfirm, onClose }: { app: AppDe
 
         <div className="flex gap-3 justify-end">
           <button onClick={onClose} className="px-5 py-2.5 text-sm font-semibold border border-border rounded-lg cursor-pointer text-text-secondary bg-transparent hover:border-text-secondary transition-colors font-mono">Cancel</button>
-          <button onClick={() => onConfirm(managedVolumes.filter(v => kept[v.name]).map(v => v.name))} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-yellow-400 text-bg-primary hover:shadow-[0_0_20px_rgba(250,204,21,0.3)] transition-all font-mono">Replace &amp; Install</button>
+          <button onClick={() => onConfirm([])} disabled={managedVolumes.length > 0} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-yellow-400 text-bg-primary hover:shadow-[0_0_20px_rgba(250,204,21,0.3)] transition-all font-mono disabled:opacity-50 disabled:cursor-not-allowed">Replace &amp; Install</button>
         </div>
       </div>
     </div>

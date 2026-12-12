@@ -79,6 +79,8 @@ type ContainerManager interface {
 	Push(ctid int, src, dst, perms string) error
 	GetIP(ctid int) (string, error)
 	GetConfig(ctx context.Context, ctid int) (map[string]interface{}, error)
+	// GetConfigCurrent returns the applied config without pending changes.
+	GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error)
 	UpdateConfig(ctx context.Context, ctid int, params url.Values) error
 	DetachMountPoints(ctx context.Context, ctid int, indexes []int) error
 	GetStorageInfo(ctx context.Context, storageID string) (*StorageInfo, error)
@@ -159,6 +161,9 @@ type Engine struct {
 	mu      sync.Mutex
 	ctidMu  sync.Mutex // serializes CTID allocation → container creation
 	cancels map[string]context.CancelFunc
+
+	opMu sync.Mutex        // guards ops
+	ops  map[string]string // reserved install/stack keys -> holder (see reserve)
 }
 
 // New creates a new Engine, opening the SQLite database.
@@ -182,19 +187,9 @@ func New(cfg *config.Config, cat *catalog.Catalog, dataDir string, cm ContainerM
 		fmt.Printf("  engine:  warning: orphan recovery failed: %v\n", err)
 	} else if len(orphans) > 0 {
 		fmt.Printf("  engine:  recovered %d orphaned job(s) from previous run\n", len(orphans))
-		// Destroy containers that were left behind by interrupted jobs
 		if cm != nil {
 			for _, o := range orphans {
-				if o.CTID > 0 {
-					fmt.Printf("  engine:  destroying orphaned container %d (job %s)\n", o.CTID, o.ID)
-					// Use independent context: cleanup must complete even if parent is cancelled
-					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
-					_ = cm.Stop(cleanCtx, o.CTID)
-					if err := cm.Destroy(cleanCtx, o.CTID); err != nil {
-						fmt.Printf("  engine:  warning: failed to destroy container %d: %v\n", o.CTID, err)
-					}
-					cleanCancel()
-				}
+				e.recoverOrphan(o)
 			}
 		}
 	}
@@ -202,8 +197,71 @@ func New(cfg *config.Config, cat *catalog.Catalog, dataDir string, cm ContainerM
 	return e, nil
 }
 
+// recoverOrphan reconciles one job that was running when the service stopped.
+// Only a container the job recorded as created is destroyed; an unknown or
+// unconfirmed one is reported and left alone. For rebuilds, the install or
+// stack is marked as error when its recorded container no longer exists.
+func (e *Engine) recoverOrphan(o *Job) {
+	logf := func(level, msg string, args ...interface{}) {
+		m := fmt.Sprintf(msg, args...)
+		fmt.Printf("  engine:  job %s: %s\n", o.ID, m)
+		_ = e.store.AppendLog(&LogEntry{JobID: o.ID, Timestamp: time.Now(), Level: level, Message: m})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	switch {
+	case o.CreatedCTID > 0:
+		logf("warn", "Destroying container %d created by this interrupted job", o.CreatedCTID)
+		_ = e.cm.Stop(ctx, o.CreatedCTID)
+		if err := e.destroyWithRetry(ctx, o.CreatedCTID, func(f string, a ...interface{}) { logf("warn", f, a...) }); err != nil {
+			logf("error", "Failed to destroy container %d: %v", o.CreatedCTID, err)
+		}
+	case o.CreatedCTID < 0 && o.CTID > 0:
+		logf("warn", "Job predates ownership tracking; not destroying CT %d. Check it by hand.", o.CTID)
+	case o.CTID > 0 && o.Type != JobTypeUninstall:
+		logf("warn", "CT %d was allocated but never confirmed created by this job; not destroying it. Check it by hand.", o.CTID)
+	}
+
+	if o.Type != JobTypeUpdate && o.Type != JobTypeEdit {
+		return
+	}
+	gone := func(ctid int) bool {
+		if ctid <= 0 {
+			return true
+		}
+		_, err := e.cm.Status(ctx, ctid)
+		return err != nil && isContainerGone(err)
+	}
+	if o.InstallID != "" {
+		if inst, err := e.store.GetInstall(o.InstallID); err == nil && inst.Status != "uninstalled" && gone(inst.CTID) {
+			inst.CTID = 0
+			inst.Status = "error"
+			if err := e.store.UpdateInstall(inst); err != nil {
+				logf("error", "Could not mark install %s as error: %v", inst.ID, err)
+			} else {
+				logf("warn", "Install %s has no container after the interrupted rebuild; marked as error", inst.ID)
+			}
+		}
+	}
+	if o.StackID != "" {
+		if st, err := e.store.GetStack(o.StackID); err == nil && st.Status != "uninstalled" && gone(st.CTID) {
+			st.CTID = 0
+			st.Status = "error"
+			if err := e.store.UpdateStack(st); err != nil {
+				logf("error", "Could not mark stack %s as error: %v", st.ID, err)
+			} else {
+				logf("warn", "Stack %s has no container after the interrupted rebuild; marked as error", st.ID)
+			}
+		}
+	}
+}
+
 // CancelJob cancels a running job by ID.
-// It cancels the context and also stops the container to kill any running pct exec.
+// It cancels the context and, if the job has created a container, stops that
+// container to interrupt any running pct exec. A container the job did not
+// create (for example the install's existing container during a rebuild) is
+// never touched here.
 func (e *Engine) CancelJob(jobID string) error {
 	e.mu.Lock()
 	cancel, ok := e.cancels[jobID]
@@ -213,14 +271,13 @@ func (e *Engine) CancelJob(jobID string) error {
 	}
 	cancel()
 
-	// Also stop the container to interrupt any running pct exec (e.g. pip install)
 	job, err := e.store.GetJob(jobID)
-	if err == nil && job.CTID > 0 {
+	if err == nil && job.CreatedCTID > 0 {
 		go func() {
 			// Use independent context: cancellation cleanup must complete even if caller disconnects
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanCancel()
-			_ = e.cm.Stop(cleanCtx, job.CTID)
+			_ = e.cm.Stop(cleanCtx, job.CreatedCTID)
 		}()
 	}
 
@@ -229,6 +286,11 @@ func (e *Engine) CancelJob(jobID string) error {
 
 // StartContainer starts a stopped container for an existing install.
 func (e *Engine) StartContainer(installID string) error {
+	release, err := e.reserve("start", installKey(installID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return fmt.Errorf("install %q not found", installID)
@@ -241,6 +303,11 @@ func (e *Engine) StartContainer(installID string) error {
 
 // StopContainer gracefully stops a container for an existing install.
 func (e *Engine) StopContainer(installID string) error {
+	release, err := e.reserve("stop", installKey(installID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return fmt.Errorf("install %q not found", installID)
@@ -253,6 +320,11 @@ func (e *Engine) StopContainer(installID string) error {
 
 // RestartContainer stops then starts a container for an existing install.
 func (e *Engine) RestartContainer(ctx context.Context, installID string) error {
+	release, err := e.reserve("restart", installKey(installID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return fmt.Errorf("install %q not found", installID)
@@ -321,27 +393,46 @@ func (e *Engine) StartInstall(req InstallRequest) (*Job, error) {
 		return nil, fmt.Errorf("app %q not found in catalog", req.AppID)
 	}
 
-	// Prevent duplicate installs — unless replace_existing is set.
-	var preservedMountPoints []MountPoint
-	if inst, exists := e.store.HasActiveInstallForApp(req.AppID); exists {
-		if req.ReplaceExisting {
-			preserved, err := e.syncUninstall(inst, req.KeepVolumes)
-			if err != nil {
-				return nil, fmt.Errorf("replacing existing install: %w", err)
-			}
-			preservedMountPoints = preserved
-		} else {
-			return nil, &ErrDuplicate{
-				Message:   fmt.Sprintf("app %q is already installed (CTID %d, status: %s)", req.AppID, inst.CTID, inst.Status),
-				InstallID: inst.ID,
-			}
-		}
-	}
 	if job, exists := e.store.HasActiveJobForApp(req.AppID); exists {
 		return nil, &ErrDuplicate{
 			Message: fmt.Sprintf("app %q already has an active install job (state: %s)", req.AppID, job.State),
 			JobID:   job.ID,
 		}
+	}
+
+	// Prevent duplicate installs — unless replace_existing is set, in which case
+	// the existing install is reserved now and only destroyed once the new
+	// request has passed every side-effect-free check.
+	var existing *Install
+	if inst, exists := e.store.HasActiveInstallForApp(req.AppID); exists {
+		if !req.ReplaceExisting {
+			return nil, &ErrDuplicate{
+				Message:   fmt.Sprintf("app %q is already installed (CTID %d, status: %s)", req.AppID, inst.CTID, inst.Status),
+				InstallID: inst.ID,
+			}
+		}
+		// Replacing destroys the existing container. Until volumes can be handed
+		// to the new container, any managed volume means refusing, whether or not
+		// the caller asked to keep it.
+		if err := refuseManagedVolumes("replace "+inst.AppName, inst.MountPoints); err != nil {
+			return nil, err
+		}
+		if !req.AcknowledgeDataLoss {
+			return nil, &ErrRefused{Reason: fmt.Sprintf(
+				"replacing %s destroys its container (CT %d) and all of its managed volumes; "+
+					"resend with acknowledge_data_loss=true to confirm", inst.AppName, inst.CTID)}
+		}
+		release, err := e.reserve("replace", installKey(inst.ID))
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		// Re-read under the reservation: the install may have changed meanwhile.
+		cur, err := e.store.GetInstall(inst.ID)
+		if err != nil || cur.Status == "uninstalled" {
+			return nil, fmt.Errorf("install %q changed while preparing the replacement; retry", inst.ID)
+		}
+		existing = cur
 	}
 
 	// Validate common request inputs (hostname, bridge, IP, MAC, env vars, devices)
@@ -464,28 +555,28 @@ func (e *Engine) StartInstall(req InstallRequest) (*Job, error) {
 		job.Devices = filterAllowedDevices(job.Devices, e.cfg.GPU.AllowedDevices)
 	}
 
-	job.MountPoints = buildMountPoints(app, req, preservedMountPoints)
+	job.MountPoints = buildMountPoints(app, req, nil)
 
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating job: %w", err)
 	}
 
-	// Run asynchronously with cancel support
-	ctx, cancel := context.WithCancel(context.Background())
-	e.mu.Lock()
-	e.cancels[job.ID] = cancel
-	e.mu.Unlock()
+	if existing != nil {
+		ictx := &installContext{ctx: context.Background(), engine: e, job: job, manifest: app}
+		ictx.info("Replacing existing install %s (CT %d): checking the new request first", existing.ID, existing.CTID)
+		if !e.runPipeline(ictx, preflightSteps) {
+			return nil, fmt.Errorf("replacement request rejected, existing install left untouched: %s", job.Error)
+		}
+		if err := e.syncUninstall(existing); err != nil {
+			ictx.log("error", "Removing the existing install failed: %v", err)
+			ictx.finish(StateFailed, fmt.Sprintf("replacing existing install: %v", err))
+			return nil, fmt.Errorf("replacing existing install: %w", err)
+		}
+		ictx.info("Existing install %s removed", existing.ID)
+	}
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go func() {
-		defer func() {
-			e.mu.Lock()
-			delete(e.cancels, job.ID)
-			e.mu.Unlock()
-			cancel()
-		}()
-		e.runInstall(ctx, job)
-	}()
+	e.launch(job, nil, func(ctx context.Context) { e.runInstall(ctx, job) })
 
 	return snap, nil
 }
@@ -606,106 +697,71 @@ func (e *Engine) PurgeInstall(installID string) error {
 	return e.store.DeleteInstall(inst.ID)
 }
 
-// syncUninstall stops and destroys an existing install synchronously.
-// Used by replace_existing flow for test installs.
-// keepVolumeNames lists specific volume names to detach and preserve for reattachment.
-// Returns the preserved mount points (with VolumeIDs) for the kept volumes.
-func (e *Engine) syncUninstall(inst *Install, keepVolumeNames []string) ([]MountPoint, error) {
+// syncUninstall stops and destroys an existing install synchronously, deleting
+// its managed volumes with it, then removes the install record. Used by the
+// replace_existing flow; the caller holds the install's reservation and has the
+// caller's acknowledgement that the data goes.
+func (e *Engine) syncUninstall(inst *Install) error {
 	bgCtx := context.Background()
-	ctGone := inst.CTID <= 0
-
-	if !ctGone {
-		// Stop container
-		if err := e.cm.Stop(bgCtx, inst.CTID); err != nil {
-			if isContainerGone(err) {
-				ctGone = true
-			} else {
-				fmt.Fprintf(os.Stderr, "syncUninstall: stop CTID %d: %v\n", inst.CTID, err)
-			}
+	if inst.CTID > 0 {
+		vols, gone, err := e.liveManagedVolumes(bgCtx, inst.CTID)
+		if err != nil {
+			return err
+		}
+		if len(vols) > 0 {
+			return &ErrRefused{Reason: fmt.Sprintf(
+				"CT %d has managed volume(s) %s that would be deleted with it; refusing to replace it",
+				inst.CTID, strings.Join(vols, ", "))}
+		}
+		if gone {
+			inst.CTID = 0
 		}
 	}
-
-	// Build set of volume names to keep
-	keepSet := make(map[string]bool, len(keepVolumeNames))
-	for _, name := range keepVolumeNames {
-		keepSet[name] = true
-	}
-
-	// Detach only the volumes we want to keep before destroy
-	hasDetachedVolumes := false
-	if !ctGone && len(keepSet) > 0 && len(inst.MountPoints) > 0 {
-		var detachIndexes []int
-		for _, mp := range inst.MountPoints {
-			if mp.Type == "volume" && keepSet[mp.Name] {
-				detachIndexes = append(detachIndexes, mp.Index)
-			}
+	if inst.CTID > 0 {
+		if err := e.cm.Stop(bgCtx, inst.CTID); err != nil && !isContainerGone(err) {
+			fmt.Fprintf(os.Stderr, "syncUninstall: stop CTID %d: %v\n", inst.CTID, err)
 		}
-		if len(detachIndexes) > 0 {
-			// Capture volume IDs from container config before detaching
-			if config, err := e.cm.GetConfig(bgCtx, inst.CTID); err == nil {
-				for i := range inst.MountPoints {
-					if inst.MountPoints[i].Type != "volume" || !keepSet[inst.MountPoints[i].Name] {
-						continue
-					}
-					key := fmt.Sprintf("mp%d", inst.MountPoints[i].Index)
-					if val, ok := config[key]; ok {
-						if valStr, ok := val.(string); ok {
-							parts := strings.SplitN(valStr, ",", 2)
-							if len(parts) > 0 {
-								inst.MountPoints[i].VolumeID = parts[0]
-							}
-						}
-					}
-				}
-			}
-			if err := e.cm.DetachMountPoints(bgCtx, inst.CTID, detachIndexes); err != nil {
-				fmt.Fprintf(os.Stderr, "syncUninstall: detach volumes CTID %d: %v (volumes may be destroyed)\n", inst.CTID, err)
-			} else {
-				hasDetachedVolumes = true
-			}
+		noop := func(string, ...interface{}) {}
+		if err := e.destroyWithRetry(bgCtx, inst.CTID, noop); err != nil {
+			return fmt.Errorf("destroy CTID %d: %w", inst.CTID, err)
 		}
 	}
-
-	// Destroy container (purge=true unless we detached volumes to keep)
-	if !ctGone {
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(3 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(bgCtx, inst.CTID, hasDetachedVolumes)
-			if destroyErr == nil || isContainerGone(destroyErr) {
-				destroyErr = nil
-				break
-			}
-		}
-		if destroyErr != nil {
-			return nil, fmt.Errorf("destroy CTID %d: %w", inst.CTID, destroyErr)
-		}
+	if err := e.store.DeleteInstall(inst.ID); err != nil {
+		return fmt.Errorf("deleting install record %s: %w", inst.ID, err)
 	}
-
-	// Delete the old install record (the new install will create a fresh one)
-	e.store.DeleteInstall(inst.ID)
-
-	// Return only the mount points that were kept (with VolumeIDs)
-	if hasDetachedVolumes {
-		var kept []MountPoint
-		for _, mp := range inst.MountPoints {
-			if mp.Type == "volume" && keepSet[mp.Name] && mp.VolumeID != "" {
-				kept = append(kept, mp)
-			}
-		}
-		return kept, nil
-	}
-	return nil, nil
+	return nil
 }
 
-// If keepVolumes is true, mount point volumes are detached before destroy and preserved.
+// Uninstall stops and destroys an install's container and removes the install
+// record. Managed volumes are destroyed with the container: keeping them is
+// refused because Proxmox frees detached volumes on destroy.
 func (e *Engine) Uninstall(installID string, keepVolumeNames []string, deleteBindPaths []string) (*Job, error) {
-	// Find the install
+	release, err := e.reserve("uninstall", installKey(installID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
+	}
+
+	var keepManaged []MountPoint
+	for _, mp := range inst.MountPoints {
+		for _, name := range keepVolumeNames {
+			if mp.Type == "volume" && mp.Name == name {
+				keepManaged = append(keepManaged, mp)
+			}
+		}
+	}
+	if err := refuseManagedVolumes("keep volumes on uninstall", keepManaged); err != nil {
+		return nil, err
 	}
 
 	// Validate deleteBindPaths — only allow paths that are actual bind mount host paths on this install
@@ -723,41 +779,42 @@ func (e *Engine) Uninstall(installID string, keepVolumeNames []string, deleteBin
 
 	now := time.Now()
 	job := &Job{
-		ID:        generateID(),
-		Type:      JobTypeUninstall,
-		State:     StateQueued,
-		AppID:     inst.AppID,
-		AppName:   inst.AppName,
-		CTID:      inst.CTID,
-		Node:      inst.Node,
-		Pool:      inst.Pool,
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          generateID(),
+		Type:        JobTypeUninstall,
+		State:       StateQueued,
+		AppID:       inst.AppID,
+		AppName:     inst.AppName,
+		CTID:        inst.CTID,
+		InstallID:   inst.ID,
+		Node:        inst.Node,
+		Pool:        inst.Pool,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating uninstall job: %w", err)
 	}
+	e.rebind("uninstall", job.ID, installKey(installID))
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runUninstall(job, inst, keepVolumeNames, deleteBindPaths)
+	launched = true
+	go func() {
+		defer release()
+		e.runUninstall(job, inst, deleteBindPaths)
+	}()
 
 	return snap, nil
 }
 
-func (e *Engine) runUninstall(job *Job, inst *Install, keepVolumeNames []string, deleteBindPaths []string) {
-	ctx := &installContext{engine: e, job: job}
-	keepSet := make(map[string]bool, len(keepVolumeNames))
-	for _, n := range keepVolumeNames {
-		keepSet[n] = true
-	}
-	keepVolumes := len(keepVolumeNames) > 0
+func (e *Engine) runUninstall(job *Job, inst *Install, deleteBindPaths []string) {
+	ctx := &installContext{ctx: context.Background(), engine: e, job: job}
 	deleteBindSet := make(map[string]bool, len(deleteBindPaths))
 	for _, p := range deleteBindPaths {
 		deleteBindSet[p] = true
 	}
 
-	ctx.info("Starting uninstall of %s (CTID %d, keepVolumes=%v)", inst.AppName, inst.CTID, keepVolumeNames)
+	ctx.info("Starting uninstall of %s (CTID %d)", inst.AppName, inst.CTID)
 
 	bgCtx := context.Background()
 	ctGone := inst.CTID <= 0 // no valid container to destroy (e.g. failed edit)
@@ -766,7 +823,6 @@ func (e *Engine) runUninstall(job *Job, inst *Install, keepVolumeNames []string,
 		ctx.info("No valid container (CTID %d) — skipping Proxmox cleanup", inst.CTID)
 	}
 
-	// Stop container
 	if !ctGone {
 		ctx.transition("stopping")
 		ctx.info("Stopping container %d...", inst.CTID)
@@ -780,86 +836,14 @@ func (e *Engine) runUninstall(job *Job, inst *Install, keepVolumeNames []string,
 				ctx.warn("Force stop error: %v", err)
 			}
 		}
-		if !ctGone {
-			ctx.info("Container %d stopped", inst.CTID)
-		}
 	}
 
-	// If keeping volumes, detach selected managed volumes before destroy (bind mounts don't need detaching)
-	if !ctGone && keepVolumes && len(inst.MountPoints) > 0 {
-		var managedIndexes []int
-		for _, mp := range inst.MountPoints {
-			if mp.Type == "volume" && keepSet[mp.Name] {
-				managedIndexes = append(managedIndexes, mp.Index)
-			}
-		}
-
-		if len(managedIndexes) > 0 {
-			ctx.transition("detaching_volumes")
-
-			// Read fresh config to get current volume IDs
-			if config, err := e.cm.GetConfig(bgCtx, inst.CTID); err == nil {
-				for i := range inst.MountPoints {
-					if inst.MountPoints[i].Type != "volume" {
-						continue
-					}
-					key := fmt.Sprintf("mp%d", inst.MountPoints[i].Index)
-					if val, ok := config[key]; ok {
-						if valStr, ok := val.(string); ok {
-							parts := strings.SplitN(valStr, ",", 2)
-							if len(parts) > 0 {
-								inst.MountPoints[i].VolumeID = parts[0]
-							}
-						}
-					}
-				}
-			}
-
-			// Detach only managed volume mount points from config
-			for _, mp := range inst.MountPoints {
-				if mp.Type == "volume" {
-					ctx.info("Detaching volume %s (%s): %s", mp.Name, fmt.Sprintf("mp%d", mp.Index), mp.VolumeID)
-				}
-			}
-			if err := e.cm.DetachMountPoints(bgCtx, inst.CTID, managedIndexes); err != nil {
-				if isContainerGone(err) {
-					ctx.info("Container %d config already removed — skipping detach", inst.CTID)
-					ctGone = true
-				} else {
-					ctx.warn("Failed to detach mount points: %v — volumes may be destroyed", err)
-				}
-			}
-		}
-	}
-
-	// Destroy container with retries (container may need a moment to fully stop)
 	if !ctGone {
 		ctx.transition("destroying")
-		ctx.info("Destroying container %d...", inst.CTID)
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(5 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(bgCtx, inst.CTID, keepVolumes)
-			if destroyErr == nil {
-				break
-			}
-			if isContainerGone(destroyErr) {
-				ctx.info("Container %d already removed", inst.CTID)
-				destroyErr = nil
-				break
-			}
-			ctx.warn("Destroy attempt %d failed: %v", attempt+1, destroyErr)
-		}
-		if destroyErr != nil {
-			ctx.log("error", "Failed to destroy container after retries: %v", destroyErr)
-			job.State = StateFailed
-			job.Error = fmt.Sprintf("destroy: %v", destroyErr)
-			now := time.Now()
-			job.UpdatedAt = now
-			job.CompletedAt = &now
-			e.store.UpdateJob(job)
+		ctx.info("Destroying container %d and its managed volumes...", inst.CTID)
+		if err := e.destroyWithRetry(bgCtx, inst.CTID, ctx.warn); err != nil {
+			ctx.log("error", "Failed to destroy container after retries: %v", err)
+			ctx.finish(StateFailed, fmt.Sprintf("destroy: %v", err))
 			return
 		}
 	}
@@ -879,29 +863,18 @@ func (e *Engine) runUninstall(job *Job, inst *Install, keepVolumeNames []string,
 		}
 	}
 
-	// Only preserve install record if there are managed volumes worth keeping
-	hasKeptManagedVolumes := false
-	for _, mp := range inst.MountPoints {
-		if mp.Type == "volume" && keepSet[mp.Name] {
-			hasKeptManagedVolumes = true
-			break
-		}
-	}
-	if hasKeptManagedVolumes {
-		// Preserve install record with "uninstalled" status and volume IDs
-		inst.Status = "uninstalled"
-		inst.CTID = 0
-		e.store.UpdateInstall(inst)
-		ctx.info("Install record preserved with managed volume(s)")
-	} else {
-		// Remove install record entirely
-		e.store.DeleteInstall(inst.ID)
+	if err := e.store.DeleteInstall(inst.ID); err != nil {
+		ctx.log("error", "Container removed but deleting the install record failed: %v", err)
+		ctx.finish(StateFailed, fmt.Sprintf("delete install record: %v", err))
+		return
 	}
 
 	ctx.transition(StateCompleted)
 	now := time.Now()
 	job.CompletedAt = &now
-	e.store.UpdateJob(job)
+	if err := e.store.UpdateJob(job); err != nil {
+		fmt.Printf("  engine:  error: saving job %s: %v\n", job.ID, err)
+	}
 	ctx.info("Uninstall complete. Container %d destroyed.", inst.CTID)
 }
 
@@ -1070,8 +1043,22 @@ func (e *Engine) ListInstallsEnriched() ([]*InstallListItem, error) {
 	return items, nil
 }
 
-// Reinstall creates a new container for a previously uninstalled app, reattaching preserved volumes.
+// Reinstall recreates a container for an uninstalled install from its record.
+// Records with preserved managed volumes are refused: the volumes were freed when
+// the old container was destroyed, and the recorded volume ID may now name
+// another container's data after the CTID was reused.
 func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error) {
+	release, err := e.reserve("reinstall", installKey(installID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
@@ -1082,14 +1069,20 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 	if len(inst.MountPoints) == 0 {
 		return nil, fmt.Errorf("install %q has no preserved volumes to reattach", installID)
 	}
+	if names := managedVolumeNames(inst.MountPoints); len(names) > 0 {
+		return nil, &ErrRefused{Reason: fmt.Sprintf(
+			"refusing to reinstall %s: the recorded volume(s) %s cannot be verified. The appstore's "+
+				"\"keep volumes\" never preserved managed volumes (Proxmox freed them with the old "+
+				"container), and after a container ID is reused the recorded volume ID can name another "+
+				"container's data. Purge this record and install fresh",
+			inst.AppName, strings.Join(names, ", "))}
+	}
 
-	// Look up the app
 	app, ok := e.catalog.Get(inst.AppID)
 	if !ok {
 		return nil, fmt.Errorf("app %q not found in catalog", inst.AppID)
 	}
 
-	// Use existing values with optional overrides
 	storage := inst.Storage
 	if req.Storage != "" {
 		storage = req.Storage
@@ -1111,6 +1104,19 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 		diskGB = req.DiskGB
 	}
 
+	inputs := make(map[string]string, len(inst.Inputs)+len(req.Inputs))
+	for k, v := range inst.Inputs {
+		inputs[k] = v
+	}
+	for k, v := range req.Inputs {
+		inputs[k] = v
+	}
+	for _, input := range app.Inputs {
+		if _, exists := inputs[input.Key]; !exists && input.Default != nil {
+			inputs[input.Key] = fmt.Sprintf("%v", input.Default)
+		}
+	}
+
 	now := time.Now()
 	job := &Job{
 		ID:          generateID(),
@@ -1119,6 +1125,7 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 		AppID:       inst.AppID,
 		AppName:     inst.AppName,
 		AppSource:   app.Source,
+		InstallID:   inst.ID,
 		Node:        e.cfg.NodeName,
 		Pool:        inst.Pool,
 		Storage:     storage,
@@ -1126,96 +1133,64 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 		Cores:       cores,
 		MemoryMB:    memoryMB,
 		DiskGB:      diskGB,
-		Inputs:      req.Inputs,
+		Hostname:    inst.Hostname,
+		IPAddress:   inst.IPAddress,
+		MACAddress:  inst.MACAddress,
+		OnBoot:      inst.OnBoot,
+		Unprivileged: inst.Unprivileged,
+		Inputs:      inputs,
 		Outputs:     make(map[string]string),
-		MountPoints: inst.MountPoints, // Carry preserved volumes with VolumeIDs
-		CPUPin:      inst.CPUPin,      // Carry CPU pinning forward
+		MountPoints: inst.MountPoints,
+		Devices:     inst.Devices,
+		EnvVars:     inst.EnvVars,
+		CPUPin:      inst.CPUPin,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-
-	if job.Inputs == nil {
-		job.Inputs = make(map[string]string)
-	}
-	// Apply input defaults from manifest
-	for _, input := range app.Inputs {
-		if _, exists := job.Inputs[input.Key]; !exists && input.Default != nil {
-			job.Inputs[input.Key] = fmt.Sprintf("%v", input.Default)
-		}
+	if err := validateInputs(app, job.Inputs); err != nil {
+		return nil, err
 	}
 
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating reinstall job: %w", err)
 	}
+	e.rebind("reinstall", job.ID, installKey(installID))
 
-	// Run install pipeline — on success, update the existing install record
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runReinstall(job, inst)
-
+	launched = true
+	e.launch(job, release, func(ctx context.Context) {
+		e.runReinstall(ctx, job, inst, app)
+	})
 	return snap, nil
 }
 
-func (e *Engine) runReinstall(job *Job, inst *Install) {
-	app, ok := e.catalog.Get(job.AppID)
-	if !ok {
-		job.State = StateFailed
-		job.Error = fmt.Sprintf("app %q not found in catalog", job.AppID)
-		now := time.Now()
-		job.UpdatedAt = now
-		job.CompletedAt = &now
-		e.store.UpdateJob(job)
+func (e *Engine) runReinstall(bg context.Context, job *Job, inst *Install, app *catalog.AppManifest) {
+	ictx := &installContext{ctx: bg, engine: e, job: job, manifest: app, hwAddr: job.MACAddress}
+	ictx.info("Starting reinstall of %s", app.Name)
+	if !e.runPipeline(ictx, installSteps) {
 		return
 	}
-
-	ctx := &installContext{
-		engine:   e,
-		job:      job,
-		manifest: app,
-	}
-
-	ctx.info("Starting reinstall of %s with %d preserved volume(s)", app.Name, len(job.MountPoints))
-
-	for _, step := range installSteps {
-		ctx.transition(step.state)
-
-		if err := step.fn(ctx); err != nil {
-			ctx.log("error", "Failed at %s: %v", step.state, err)
-			ctx.job.State = StateFailed
-			ctx.job.Error = fmt.Sprintf("%s: %v", step.state, err)
-			now := time.Now()
-			ctx.job.UpdatedAt = now
-			ctx.job.CompletedAt = &now
-			e.store.UpdateJob(ctx.job)
-			return
-		}
-	}
-
-	// Success — update the existing install record
-	ctx.transition(StateCompleted)
-	now := time.Now()
-	ctx.job.CompletedAt = &now
-	e.store.UpdateJob(ctx.job)
-
-	inst.CTID = ctx.job.CTID
-	inst.Status = "running"
-	inst.Storage = ctx.job.Storage
-	inst.Bridge = ctx.job.Bridge
-	inst.Cores = ctx.job.Cores
-	inst.MemoryMB = ctx.job.MemoryMB
-	inst.DiskGB = ctx.job.DiskGB
-	inst.Outputs = ctx.job.Outputs
-	inst.MountPoints = ctx.job.MountPoints
-	inst.CPUPin = ctx.job.CPUPin
-	inst.AppVersion = app.Version
-	e.store.UpdateInstall(inst)
-
-	ctx.info("Reinstall complete! Container %d is running with reattached volumes.", ctx.job.CTID)
+	e.commitRebuild(ictx, inst, app)
+	ictx.info("Reinstall complete! Container %d is running.", job.CTID)
 }
 
 // Update creates a new container for an active install using the latest catalog version.
-// Unlike Reinstall (which requires uninstalled status and preserved volumes), Update works
-// on running/stopped installs and destroys the old container before re-provisioning.
+// Unlike Reinstall (which requires uninstalled status), Update works on
+// running/stopped installs and destroys the old container before re-provisioning.
+// Installs with managed volumes are refused (their data would be destroyed), and
+// the caller must acknowledge that the old root filesystem is lost.
 func (e *Engine) Update(installID string, req ReinstallRequest) (*Job, error) {
+	release, err := e.reserve("update", installKey(installID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
@@ -1232,15 +1207,27 @@ func (e *Engine) Update(installID string, req ReinstallRequest) (*Job, error) {
 	if !isNewerVersion(app.Version, inst.AppVersion) {
 		return nil, fmt.Errorf("no update available: catalog version %s is not newer than installed %s", app.Version, inst.AppVersion)
 	}
+	if err := refuseManagedVolumes("update "+inst.AppName, inst.MountPoints); err != nil {
+		return nil, err
+	}
+	if err := requireDataLossAck("Updating "+inst.AppName, req.AcknowledgeDataLoss); err != nil {
+		return nil, err
+	}
 
 	job := e.newUpdateJob(inst, app, req)
+	if err := validateInputs(app, job.Inputs); err != nil {
+		return nil, err
+	}
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating update job: %w", err)
 	}
+	e.rebind("update", job.ID, installKey(installID))
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runUpdate(job, inst)
-
+	launched = true
+	e.launch(job, release, func(ctx context.Context) {
+		e.runRebuild(ctx, job, inst, app, fmt.Sprintf("update of %s from v%s to v%s", app.Name, inst.AppVersion, app.Version))
+	})
 	return snap, nil
 }
 
@@ -1291,6 +1278,7 @@ func (e *Engine) newUpdateJob(inst *Install, app *catalog.AppManifest, req Reins
 		ID:           generateID(),
 		Type:         JobTypeUpdate,
 		State:        StateQueued,
+		InstallID:    inst.ID,
 		AppID:        inst.AppID,
 		AppName:      inst.AppName,
 		AppSource:    app.Source,
@@ -1317,164 +1305,135 @@ func (e *Engine) newUpdateJob(inst *Install, app *catalog.AppManifest, req Reins
 	}
 }
 
-func (e *Engine) runUpdate(job *Job, inst *Install) {
-	app, ok := e.catalog.Get(job.AppID)
-	if !ok {
-		job.State = StateFailed
-		job.Error = fmt.Sprintf("app %q not found in catalog", job.AppID)
-		now := time.Now()
-		job.UpdatedAt = now
-		job.CompletedAt = &now
-		e.store.UpdateJob(job)
-		return
-	}
-
-	ctx := &installContext{
-		engine:   e,
-		job:      job,
-		manifest: app,
-	}
-
-	ctx.info("Starting update of %s from v%s to v%s", app.Name, inst.AppVersion, app.Version)
-
-	failUpdate := func(format string, args ...any) {
-		ctx.log("error", format, args...)
-		job.State = StateFailed
-		job.Error = fmt.Sprintf(format, args...)
-		now := time.Now()
-		job.UpdatedAt = now
-		job.CompletedAt = &now
-		e.store.UpdateJob(job)
-	}
+// runRebuild replaces inst's container with a fresh one built from job. The old
+// container is only touched after every side-effect-free check has passed and
+// the job has not been cancelled; once it is gone the install is recorded as
+// having no container, so a failure or restart can never leave a "running"
+// install pointing at a container that no longer exists.
+func (e *Engine) runRebuild(bg context.Context, job *Job, inst *Install, app *catalog.AppManifest, what string) {
+	ictx := &installContext{ctx: bg, engine: e, job: job, manifest: app}
+	ictx.info("Starting %s", what)
 
 	// Prefer user-set MAC from install record; otherwise keep the old container's
 	// MAC so DHCP hands the replacement the same IP.
 	if inst.MACAddress != "" {
-		ctx.hwAddr = inst.MACAddress
-		ctx.info("Using stored MAC address: %s", ctx.hwAddr)
+		ictx.hwAddr = inst.MACAddress
+		ictx.info("Using stored MAC address: %s", ictx.hwAddr)
+	} else if inst.CTID > 0 {
+		if cfg, err := e.cm.GetConfig(bg, inst.CTID); err == nil {
+			if net0, ok := cfg["net0"].(string); ok {
+				ictx.hwAddr = extractHWAddr(net0)
+				if ictx.hwAddr != "" {
+					ictx.info("Preserved MAC address from container: %s", ictx.hwAddr)
+				}
+			}
+		} else {
+			ictx.warn("Could not read container config for MAC address: %v", err)
+		}
 	}
 
-	// Destroy old container first
+	// 1. Checks with no side effects. A failure here leaves everything as it was.
+	if !e.runPipeline(ictx, preflightSteps) {
+		ictx.info("The existing container CT %d was not touched", inst.CTID)
+		return
+	}
+	if bg.Err() != nil {
+		ictx.finish(StateCancelled, "cancelled by user")
+		ictx.info("Cancelled before the existing container CT %d was touched", inst.CTID)
+		return
+	}
+
+	// 2. Retire the old container. retireContainer re-checks the live config and
+	// refuses if any managed volume would be deleted with it.
 	if inst.CTID > 0 {
-		bgCtx := context.Background()
-
-		config, configErr := e.cm.GetConfig(bgCtx, inst.CTID)
-		if configErr != nil {
-			ctx.warn("Could not read container config: %v", configErr)
-		}
-		if ctx.hwAddr == "" && configErr == nil {
-			if net0, ok := config["net0"].(string); ok {
-				ctx.hwAddr = extractHWAddr(net0)
-				if ctx.hwAddr != "" {
-					ctx.info("Preserved MAC address from container: %s", ctx.hwAddr)
-				}
-			}
-		}
-
-		// Detach managed volumes before destroy if present. If that fails, stop
-		// here: destroying the container would destroy the volumes with it.
-		hasDetachedVolumes := false
-		var managedIndexes []int
-		for _, mp := range inst.MountPoints {
-			if mp.Type == "volume" {
-				managedIndexes = append(managedIndexes, mp.Index)
-			}
-		}
-		if len(managedIndexes) > 0 {
-			if configErr != nil {
-				failUpdate("cannot resolve volumes of CT %d before destroy: %v — container left intact", inst.CTID, configErr)
+		ictx.transition("destroying_old_container")
+		if err := e.retireContainer(bg, inst.CTID, ictx); err != nil {
+			if errors.Is(err, errCancelledBeforeDestroy) {
+				ictx.finish(StateCancelled, "cancelled by user")
+				ictx.info("Cancelled before the existing container CT %d was touched", inst.CTID)
 				return
 			}
-			ctx.info("Detaching %d volume(s) before destroy...", len(managedIndexes))
-			for i := range inst.MountPoints {
-				if inst.MountPoints[i].Type != "volume" {
-					continue
-				}
-				key := fmt.Sprintf("mp%d", inst.MountPoints[i].Index)
-				if valStr, ok := config[key].(string); ok {
-					inst.MountPoints[i].VolumeID = strings.SplitN(valStr, ",", 2)[0]
-				}
-			}
-			if err := e.cm.DetachMountPoints(bgCtx, inst.CTID, managedIndexes); err != nil {
-				failUpdate("failed to detach volumes from CT %d: %v — container left intact", inst.CTID, err)
-				return
-			}
-			hasDetachedVolumes = true
-			// Update job's mount points with fresh volume IDs
-			job.MountPoints = inst.MountPoints
-		}
-
-		ctx.info("Stopping and destroying old container CT %d...", inst.CTID)
-		if err := e.cm.Shutdown(bgCtx, inst.CTID, 30); err != nil {
-			_ = e.cm.Stop(bgCtx, inst.CTID)
-		}
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(5 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(bgCtx, inst.CTID, hasDetachedVolumes)
-			if destroyErr == nil {
-				break
-			}
-			ctx.warn("Destroy attempt %d failed: %v", attempt+1, destroyErr)
-		}
-		if destroyErr != nil {
-			ctx.log("error", "Failed to destroy old container: %v", destroyErr)
-			job.State = StateFailed
-			job.Error = fmt.Sprintf("destroy old container: %v", destroyErr)
-			now := time.Now()
-			job.UpdatedAt = now
-			job.CompletedAt = &now
-			e.store.UpdateJob(job)
+			ictx.log("error", "%v", err)
+			ictx.finish(StateFailed, err.Error())
 			return
 		}
-		ctx.info("Old container destroyed successfully")
-		// Brief pause after destroy for ZFS dataset cleanup to fully propagate
-		time.Sleep(3 * time.Second)
-	}
-
-	// Run full install pipeline
-	for _, step := range installSteps {
-		ctx.transition(step.state)
-		if err := step.fn(ctx); err != nil {
-			ctx.log("error", "Failed at %s: %v", step.state, err)
-			ctx.job.State = StateFailed
-			ctx.job.Error = fmt.Sprintf("%s: %v", step.state, err)
-			now := time.Now()
-			ctx.job.UpdatedAt = now
-			ctx.job.CompletedAt = &now
-			e.store.UpdateJob(ctx.job)
-			return
+		inst.CTID = 0
+		inst.Status = "error"
+		if err := e.store.UpdateInstall(inst); err != nil {
+			ictx.warn("Could not record that the old container is gone: %v", err)
 		}
 	}
 
-	// Success — update the existing install record
-	ctx.transition(StateCompleted)
+	// 3. Build the replacement.
+	if !e.runPipeline(ictx, createSteps) {
+		ictx.warn("The old container was destroyed and the replacement failed; the install is marked as error")
+		return
+	}
+
+	// 4. Record the result.
+	e.commitRebuild(ictx, inst, app)
+	ictx.info("Done: %s (CT %d).", what, job.CTID)
+}
+
+// commitRebuild records a successful rebuild: the job's terminal state and the
+// install record it produced, in one transaction. If saving fails the new
+// container is left running for a human; it is never destroyed here.
+func (e *Engine) commitRebuild(ictx *installContext, inst *Install, app *catalog.AppManifest) {
+	job := ictx.job
+	updated := *inst
+	updated.CTID = job.CTID
+	updated.Status = "running"
+	updated.AppVersion = app.Version
+	if app.Source != "" {
+		updated.AppSource = app.Source
+	}
+	updated.Storage = job.Storage
+	updated.Bridge = job.Bridge
+	updated.Cores = job.Cores
+	updated.MemoryMB = job.MemoryMB
+	updated.DiskGB = job.DiskGB
+	updated.Hostname = job.Hostname
+	updated.IPAddress = job.IPAddress
+	updated.MACAddress = job.MACAddress
+	updated.OnBoot = job.OnBoot
+	updated.Unprivileged = job.Unprivileged
+	updated.Inputs = job.Inputs
+	updated.Outputs = job.Outputs
+	updated.MountPoints = job.MountPoints
+	updated.Devices = job.Devices
+	updated.EnvVars = job.EnvVars
+	updated.CPUPin = job.CPUPin
+
 	now := time.Now()
-	ctx.job.CompletedAt = &now
-	e.store.UpdateJob(ctx.job)
-
-	inst.CTID = ctx.job.CTID
-	inst.Status = "running"
-	inst.Storage = ctx.job.Storage
-	inst.Bridge = ctx.job.Bridge
-	inst.Cores = ctx.job.Cores
-	inst.MemoryMB = ctx.job.MemoryMB
-	inst.DiskGB = ctx.job.DiskGB
-	inst.Outputs = ctx.job.Outputs
-	inst.MountPoints = ctx.job.MountPoints
-	inst.CPUPin = ctx.job.CPUPin
-	inst.AppVersion = app.Version
-	e.store.UpdateInstall(inst)
-
-	ctx.info("Update complete! %s is now v%s (CT %d).", app.Name, app.Version, ctx.job.CTID)
+	job.State = StateCompleted
+	job.UpdatedAt = now
+	job.CompletedAt = &now
+	if err := e.store.CommitJobAndInstall(job, &updated); err != nil {
+		ictx.log("error", "CT %d is provisioned and running, but saving the result failed: %v. "+
+			"The container is left in place; the install record still describes the old state.", job.CTID, err)
+		ictx.finish(StateFailed, fmt.Sprintf("saving result: %v (CT %d left running)", err, job.CTID))
+		return
+	}
+	*inst = updated
+	ictx.info("State: %s", StateCompleted)
 }
 
 // EditInstall recreates a container for an active install with modified settings.
-// Unlike Update, it doesn't require a newer catalog version and preserves the MAC address
-// so DHCP leases (and thus IP addresses) are maintained across the recreate.
+// It preserves the MAC address so DHCP leases (and thus IP addresses) are
+// maintained. It rebuilds from the current catalog recipe. Installs with managed
+// volumes are refused, and the caller must acknowledge the root filesystem loss.
 func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
+	release, err := e.reserve("edit", installKey(installID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
@@ -1492,6 +1451,12 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 	app, ok := e.catalog.Get(inst.AppID)
 	if !ok {
 		return nil, fmt.Errorf("app %q not found in catalog", inst.AppID)
+	}
+	if err := refuseManagedVolumes("edit "+inst.AppName, inst.MountPoints); err != nil {
+		return nil, err
+	}
+	if err := requireDataLossAck("Editing "+inst.AppName, req.AcknowledgeDataLoss); err != nil {
+		return nil, err
 	}
 
 	// Apply overrides with existing values as defaults
@@ -1532,32 +1497,33 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 
 	now := time.Now()
 	job := &Job{
-		ID:            generateID(),
-		Type:          JobTypeEdit,
-		State:         StateQueued,
-		AppID:         inst.AppID,
-		AppName:       inst.AppName,
-		AppSource:     app.Source,
-		Node:          e.cfg.NodeName,
-		Pool:          inst.Pool,
-		Storage:       inst.Storage, // storage cannot change (volumes tied to it)
-		Bridge:        bridge,
-		Cores:         cores,
-		MemoryMB:      memoryMB,
-		DiskGB:        diskGB,
-		Hostname:      inst.Hostname,
-		IPAddress:     inst.IPAddress,
-		MACAddress:    inst.MACAddress,
-		OnBoot:        inst.OnBoot,
-		Unprivileged:  inst.Unprivileged,
-		Inputs:        inputs,
-		Outputs:       make(map[string]string),
-		MountPoints:   inst.MountPoints, // carry mount points forward
-		Devices:       inst.Devices,
-		EnvVars:       inst.EnvVars,
-		CPUPin:        inst.CPUPin, // carry CPU pinning forward
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:           generateID(),
+		Type:         JobTypeEdit,
+		State:        StateQueued,
+		AppID:        inst.AppID,
+		AppName:      inst.AppName,
+		AppSource:    app.Source,
+		InstallID:    inst.ID,
+		Node:         e.cfg.NodeName,
+		Pool:         inst.Pool,
+		Storage:      inst.Storage, // storage cannot change (volumes tied to it)
+		Bridge:       bridge,
+		Cores:        cores,
+		MemoryMB:     memoryMB,
+		DiskGB:       diskGB,
+		Hostname:     inst.Hostname,
+		IPAddress:    inst.IPAddress,
+		MACAddress:   inst.MACAddress,
+		OnBoot:       inst.OnBoot,
+		Unprivileged: inst.Unprivileged,
+		Inputs:       inputs,
+		Outputs:      make(map[string]string),
+		MountPoints:  inst.MountPoints, // carry mount points forward
+		Devices:      inst.Devices,
+		EnvVars:      inst.EnvVars,
+		CPUPin:       inst.CPUPin, // carry CPU pinning forward
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 
 	// If the request includes explicit device list, use it instead of the existing one
@@ -1568,175 +1534,23 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 	if req.CPUPin != nil {
 		job.CPUPin = *req.CPUPin
 	}
+	if err := validateInputs(app, job.Inputs); err != nil {
+		return nil, err
+	}
 
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating edit job: %w", err)
 	}
+	e.rebind("edit", job.ID, installKey(installID))
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runEdit(job, inst)
-
+	launched = true
+	e.launch(job, release, func(ctx context.Context) {
+		e.runRebuild(ctx, job, inst, app, fmt.Sprintf("edit of %s (CTID %d)", app.Name, inst.CTID))
+	})
 	return snap, nil
 }
 
-func (e *Engine) runEdit(job *Job, inst *Install) {
-	app, ok := e.catalog.Get(job.AppID)
-	if !ok {
-		job.State = StateFailed
-		job.Error = fmt.Sprintf("app %q not found in catalog", job.AppID)
-		now := time.Now()
-		job.UpdatedAt = now
-		job.CompletedAt = &now
-		e.store.UpdateJob(job)
-		return
-	}
-
-	ctx := &installContext{
-		engine:   e,
-		job:      job,
-		manifest: app,
-	}
-
-	ctx.info("Starting edit of %s (CTID %d)", app.Name, inst.CTID)
-
-	bgCtx := context.Background()
-
-	// Prefer user-set MAC from install record; fall back to extracting from container
-	if inst.MACAddress != "" {
-		ctx.hwAddr = inst.MACAddress
-		ctx.info("Using stored MAC address: %s", ctx.hwAddr)
-	} else if inst.CTID > 0 {
-		if config, err := e.cm.GetConfig(bgCtx, inst.CTID); err == nil {
-			if net0, ok := config["net0"]; ok {
-				if net0Str, ok := net0.(string); ok {
-					ctx.hwAddr = extractHWAddr(net0Str)
-					if ctx.hwAddr != "" {
-						ctx.info("Preserved MAC address from container: %s", ctx.hwAddr)
-					}
-				}
-			}
-		} else {
-			ctx.warn("Could not read container config for MAC address: %v", err)
-		}
-	}
-
-	if inst.CTID > 0 {
-		// Detach managed volumes before destroy if present
-		hasDetachedVolumes := false
-		if len(inst.MountPoints) > 0 {
-			var managedIndexes []int
-			for _, mp := range inst.MountPoints {
-				if mp.Type == "volume" {
-					managedIndexes = append(managedIndexes, mp.Index)
-				}
-			}
-			if len(managedIndexes) > 0 {
-				ctx.info("Detaching %d volume(s) before destroy...", len(managedIndexes))
-				if config, err := e.cm.GetConfig(bgCtx, inst.CTID); err == nil {
-					for i := range inst.MountPoints {
-						if inst.MountPoints[i].Type != "volume" {
-							continue
-						}
-						key := fmt.Sprintf("mp%d", inst.MountPoints[i].Index)
-						if val, ok := config[key]; ok {
-							if valStr, ok := val.(string); ok {
-								parts := strings.SplitN(valStr, ",", 2)
-								if len(parts) > 0 {
-									inst.MountPoints[i].VolumeID = parts[0]
-								}
-							}
-						}
-					}
-				}
-				if err := e.cm.DetachMountPoints(bgCtx, inst.CTID, managedIndexes); err != nil {
-					ctx.warn("Failed to detach mount points: %v — volumes may be destroyed", err)
-				} else {
-					hasDetachedVolumes = true
-				}
-				// Update job's mount points with fresh volume IDs
-				job.MountPoints = inst.MountPoints
-			}
-		}
-
-		// Stop and destroy old container
-		ctx.info("Stopping and destroying old container CT %d...", inst.CTID)
-		if err := e.cm.Shutdown(bgCtx, inst.CTID, 30); err != nil {
-			_ = e.cm.Stop(bgCtx, inst.CTID)
-		}
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(5 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(bgCtx, inst.CTID, hasDetachedVolumes)
-			if destroyErr == nil {
-				break
-			}
-			ctx.warn("Destroy attempt %d failed: %v", attempt+1, destroyErr)
-		}
-		if destroyErr != nil {
-			ctx.log("error", "Failed to destroy old container: %v", destroyErr)
-			job.State = StateFailed
-			job.Error = fmt.Sprintf("destroy old container: %v", destroyErr)
-			now := time.Now()
-			job.UpdatedAt = now
-			job.CompletedAt = &now
-			e.store.UpdateJob(job)
-			return
-		}
-		ctx.info("Old container destroyed successfully")
-		time.Sleep(3 * time.Second)
-	}
-
-	// Run full install pipeline (uses ctx.hwAddr for MAC preservation)
-	for _, step := range installSteps {
-		ctx.transition(step.state)
-		if err := step.fn(ctx); err != nil {
-			ctx.log("error", "Failed at %s: %v", step.state, err)
-			ctx.job.State = StateFailed
-			ctx.job.Error = fmt.Sprintf("%s: %v", step.state, err)
-			now := time.Now()
-			ctx.job.UpdatedAt = now
-			ctx.job.CompletedAt = &now
-			e.store.UpdateJob(ctx.job)
-
-			// The old container was already destroyed — mark install as error
-			// so the UI doesn't show a ghost "running" install.
-			inst.Status = "error"
-			inst.CTID = 0
-			e.store.UpdateInstall(inst)
-			ctx.warn("Install marked as error — old container was destroyed but recreate failed")
-			return
-		}
-	}
-
-	// Success — update the existing install record (keep AppVersion unchanged)
-	ctx.transition(StateCompleted)
-	now := time.Now()
-	ctx.job.CompletedAt = &now
-	e.store.UpdateJob(ctx.job)
-
-	inst.CTID = ctx.job.CTID
-	inst.Status = "running"
-	inst.Bridge = ctx.job.Bridge
-	inst.Cores = ctx.job.Cores
-	inst.MemoryMB = ctx.job.MemoryMB
-	inst.DiskGB = ctx.job.DiskGB
-	inst.Hostname = ctx.job.Hostname
-	inst.IPAddress = ctx.job.IPAddress
-	inst.MACAddress = ctx.job.MACAddress
-	inst.OnBoot = ctx.job.OnBoot
-	inst.Unprivileged = ctx.job.Unprivileged
-	inst.Inputs = ctx.job.Inputs
-	inst.Outputs = ctx.job.Outputs
-	inst.MountPoints = ctx.job.MountPoints
-	inst.Devices = ctx.job.Devices
-	inst.EnvVars = ctx.job.EnvVars
-	inst.CPUPin = ctx.job.CPUPin
-	e.store.UpdateInstall(inst)
-
-	ctx.info("Edit complete! %s CT %d recreated with preserved MAC address.", app.Name, ctx.job.CTID)
-}
 
 // validMAC matches a standard colon-separated MAC address (e.g. BC:24:11:AB:CD:EF).
 // Kept as an alias to validMACRe in security.go for use by extractHWAddr.
@@ -1763,6 +1577,11 @@ func extractHWAddr(net0 string) string {
 // applied via the Proxmox API. Input changes trigger the app's configure()
 // lifecycle method inside the container. This is a synchronous operation.
 func (e *Engine) ReconfigureInstall(installID string, req ReconfigureRequest) (*Install, error) {
+	release, err := e.reserve("reconfigure", installKey(installID))
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
@@ -1916,6 +1735,11 @@ func (e *Engine) ListStacksEnriched() ([]*StackListItem, error) {
 
 // StartStackContainer starts a stopped stack container.
 func (e *Engine) StartStackContainer(stackID string) error {
+	release, err := e.reserve("start", stackKey(stackID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	stack, err := e.store.GetStack(stackID)
 	if err != nil {
 		return fmt.Errorf("stack %q not found", stackID)
@@ -1928,6 +1752,11 @@ func (e *Engine) StartStackContainer(stackID string) error {
 
 // StopStackContainer gracefully stops a stack container.
 func (e *Engine) StopStackContainer(stackID string) error {
+	release, err := e.reserve("stop", stackKey(stackID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	stack, err := e.store.GetStack(stackID)
 	if err != nil {
 		return fmt.Errorf("stack %q not found", stackID)
@@ -1940,6 +1769,11 @@ func (e *Engine) StopStackContainer(stackID string) error {
 
 // RestartStackContainer stops then starts a stack container.
 func (e *Engine) RestartStackContainer(ctx context.Context, stackID string) error {
+	release, err := e.reserve("restart", stackKey(stackID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	stack, err := e.store.GetStack(stackID)
 	if err != nil {
 		return fmt.Errorf("stack %q not found", stackID)
@@ -1956,6 +1790,17 @@ func (e *Engine) RestartStackContainer(ctx context.Context, stackID string) erro
 
 // UninstallStack destroys a stack's container.
 func (e *Engine) UninstallStack(stackID string) (*Job, error) {
+	release, err := e.reserve("uninstall", stackKey(stackID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	stack, err := e.store.GetStack(stackID)
 	if err != nil {
 		return nil, fmt.Errorf("stack %q not found", stackID)
@@ -1979,9 +1824,14 @@ func (e *Engine) UninstallStack(stackID string) (*Job, error) {
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating uninstall job: %w", err)
 	}
+	e.rebind("uninstall", job.ID, stackKey(stackID))
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runStackUninstall(job, stack)
+	launched = true
+	go func() {
+		defer release()
+		e.runStackUninstall(job, stack)
+	}()
 
 	return snap, nil
 }
@@ -2058,9 +1908,21 @@ func (e *Engine) runStackUninstall(job *Job, stack *Stack) {
 	ctx.info("Stack %s uninstalled. Container %d destroyed.", stack.Name, stack.CTID)
 }
 
-// EditStack recreates a stack container with modified resource settings.
-// Preserves MAC address for DHCP lease continuity.
+// EditStack recreates a stack's container with modified settings, preserving
+// its MAC address. Stacks with managed volumes are refused, and the caller must
+// acknowledge that the old root filesystem is lost.
 func (e *Engine) EditStack(stackID string, req EditRequest) (*Job, error) {
+	release, err := e.reserve("edit", stackKey(stackID))
+	if err != nil {
+		return nil, err
+	}
+	launched := false
+	defer func() {
+		if !launched {
+			release()
+		}
+	}()
+
 	stack, err := e.store.GetStack(stackID)
 	if err != nil {
 		return nil, fmt.Errorf("stack %q not found", stackID)
@@ -2072,6 +1934,28 @@ func (e *Engine) EditStack(stackID string, req EditRequest) (*Job, error) {
 	// Validate edit request inputs
 	if err := ValidateBridge(req.Bridge); err != nil {
 		return nil, err
+	}
+	if err := refuseManagedVolumes("edit stack "+stack.Name, stack.MountPoints); err != nil {
+		return nil, err
+	}
+	if err := requireDataLossAck("Editing stack "+stack.Name, req.AcknowledgeDataLoss); err != nil {
+		return nil, err
+	}
+
+	// Every member must still exist and validate before anything is touched.
+	manifests := make([]*catalog.AppManifest, 0, len(stack.Apps))
+	for _, sa := range stack.Apps {
+		m, ok := e.catalog.Get(sa.AppID)
+		if !ok {
+			return nil, fmt.Errorf("app %q not found in catalog", sa.AppID)
+		}
+		if err := m.Validate(); err != nil {
+			return nil, fmt.Errorf("app %q: %w", sa.AppID, err)
+		}
+		if err := validateInputs(m, sa.Inputs); err != nil {
+			return nil, fmt.Errorf("app %q: %w", sa.AppID, err)
+		}
+		manifests = append(manifests, m)
 	}
 
 	// Apply overrides
@@ -2097,159 +1981,119 @@ func (e *Engine) EditStack(stackID string, req EditRequest) (*Job, error) {
 
 	now := time.Now()
 	job := &Job{
-		ID:          generateID(),
-		Type:        JobTypeEdit,
-		State:       StateQueued,
-		AppID:       "stack:" + stack.Name,
-		AppName:     stack.Name,
-		Node:        e.cfg.NodeName,
-		Pool:        stack.Pool,
-		Storage:     stack.Storage, // storage cannot change (volumes tied to it)
-		Bridge:      bridge,
-		Cores:       cores,
-		MemoryMB:    memoryMB,
-		DiskGB:      diskGB,
-		Hostname:    stack.Hostname,
-		IPAddress:   stack.IPAddress,
-		MACAddress:  stack.MACAddress,
-		OnBoot:      stack.OnBoot,
+		ID:           generateID(),
+		Type:         JobTypeEdit,
+		State:        StateQueued,
+		AppID:        "stack:" + stack.Name,
+		AppName:      stack.Name,
+		Node:         e.cfg.NodeName,
+		Pool:         stack.Pool,
+		Storage:      stack.Storage, // storage cannot change (volumes tied to it)
+		Bridge:       bridge,
+		Cores:        cores,
+		MemoryMB:     memoryMB,
+		DiskGB:       diskGB,
+		Hostname:     stack.Hostname,
+		IPAddress:    stack.IPAddress,
+		MACAddress:   stack.MACAddress,
+		OnBoot:       stack.OnBoot,
 		Unprivileged: stack.Unprivileged,
-		Inputs:      make(map[string]string),
-		Outputs:     make(map[string]string),
-		MountPoints: stack.MountPoints, // carry mount points forward
-		Devices:     stack.Devices,
-		EnvVars:     stack.EnvVars,
-		StackID:     stack.ID,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		Inputs:       make(map[string]string),
+		Outputs:      make(map[string]string),
+		MountPoints:  stack.MountPoints, // carry mount points forward
+		Devices:      stack.Devices,
+		EnvVars:      stack.EnvVars,
+		StackID:      stack.ID,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 
 	if err := e.store.CreateJob(job); err != nil {
 		return nil, fmt.Errorf("creating stack edit job: %w", err)
 	}
+	e.rebind("edit", job.ID, stackKey(stackID))
 
 	snap := job.snapshot() // taken before the goroutine starts mutating job
-	go e.runStackEdit(job, stack)
-
+	launched = true
+	e.launch(job, release, func(ctx context.Context) {
+		e.runStackEdit(ctx, job, stack, manifests)
+	})
 	return snap, nil
 }
 
-func (e *Engine) runStackEdit(job *Job, stack *Stack) {
-	// Collect manifests for all apps in the stack
-	manifests := make([]*catalog.AppManifest, 0, len(stack.Apps))
-	for _, app := range stack.Apps {
-		m, ok := e.catalog.Get(app.AppID)
-		if !ok {
-			job.State = StateFailed
-			job.Error = fmt.Sprintf("app %q not found in catalog", app.AppID)
-			now := time.Now()
-			job.UpdatedAt = now
-			job.CompletedAt = &now
-			e.store.UpdateJob(job)
-			return
-		}
-		manifests = append(manifests, m)
-	}
-
-	ctx := &installContext{engine: e, job: job}
+func (e *Engine) runStackEdit(bgCtx context.Context, job *Job, stack *Stack, manifests []*catalog.AppManifest) {
+	ctx := &installContext{ctx: bgCtx, engine: e, job: job}
 	ctx.info("Starting edit of stack %s (CTID %d)", stack.Name, stack.CTID)
-
-	bgCtx := context.Background()
 
 	// Prefer user-set MAC from stack record; fall back to extracting from container
 	if stack.MACAddress != "" {
 		ctx.hwAddr = stack.MACAddress
 		ctx.info("Using stored MAC address: %s", ctx.hwAddr)
 	} else if stack.CTID > 0 {
-		if config, err := e.cm.GetConfig(bgCtx, stack.CTID); err == nil {
-			if net0, ok := config["net0"]; ok {
-				if net0Str, ok := net0.(string); ok {
-					ctx.hwAddr = extractHWAddr(net0Str)
-					if ctx.hwAddr != "" {
-						ctx.info("Preserved MAC address from container: %s", ctx.hwAddr)
-					}
+		if cfg, err := e.cm.GetConfig(bgCtx, stack.CTID); err == nil {
+			if net0, ok := cfg["net0"].(string); ok {
+				ctx.hwAddr = extractHWAddr(net0)
+				if ctx.hwAddr != "" {
+					ctx.info("Preserved MAC address from container: %s", ctx.hwAddr)
 				}
 			}
+		} else {
+			ctx.warn("Could not read container config for MAC address: %v", err)
 		}
+	}
+
+	// Checks with no side effects, before the old container is touched.
+	ctx.transition(StateValidateRequest)
+	preflight := func() error {
+		if err := validateCommonInputs(job.Hostname, job.Bridge, job.IPAddress, job.MACAddress, job.EnvVars, job.Devices); err != nil {
+			return err
+		}
+		for _, m := range manifests {
+			if err := ValidateExtraConfig(m.LXC.ExtraConfig); err != nil {
+				return fmt.Errorf("extra LXC config for %s: %w", m.ID, err)
+			}
+		}
+		return stepValidatePlacement(ctx)
+	}
+	if err := preflight(); err != nil {
+		if bgCtx.Err() != nil {
+			ctx.finish(StateCancelled, "cancelled by user")
+		} else {
+			ctx.log("error", "Failed preflight: %v", err)
+			ctx.finish(StateFailed, fmt.Sprintf("preflight: %v", err))
+		}
+		ctx.info("The existing container CT %d was not touched", stack.CTID)
+		return
+	}
+	if bgCtx.Err() != nil {
+		ctx.finish(StateCancelled, "cancelled by user")
+		ctx.info("Cancelled before the existing container CT %d was touched", stack.CTID)
+		return
 	}
 
 	if stack.CTID > 0 {
-		// Detach managed volumes before destroy
-		hasDetachedVolumes := false
-		if len(stack.MountPoints) > 0 {
-			var managedIndexes []int
-			for _, mp := range stack.MountPoints {
-				if mp.Type == "volume" {
-					managedIndexes = append(managedIndexes, mp.Index)
-				}
+		ctx.transition("destroying_old_container")
+		if err := e.retireContainer(bgCtx, stack.CTID, ctx); err != nil {
+			if errors.Is(err, errCancelledBeforeDestroy) {
+				ctx.finish(StateCancelled, "cancelled by user")
+				ctx.info("Cancelled before the existing container CT %d was touched", stack.CTID)
+				return
 			}
-			if len(managedIndexes) > 0 {
-				ctx.info("Detaching %d volume(s) before destroy...", len(managedIndexes))
-				if config, err := e.cm.GetConfig(bgCtx, stack.CTID); err == nil {
-					for i := range stack.MountPoints {
-						if stack.MountPoints[i].Type != "volume" {
-							continue
-						}
-						key := fmt.Sprintf("mp%d", stack.MountPoints[i].Index)
-						if val, ok := config[key]; ok {
-							if valStr, ok := val.(string); ok {
-								parts := strings.SplitN(valStr, ",", 2)
-								if len(parts) > 0 {
-									stack.MountPoints[i].VolumeID = parts[0]
-								}
-							}
-						}
-					}
-				}
-				if err := e.cm.DetachMountPoints(bgCtx, stack.CTID, managedIndexes); err != nil {
-					ctx.warn("Failed to detach mount points: %v", err)
-				} else {
-					hasDetachedVolumes = true
-				}
-				job.MountPoints = stack.MountPoints
-			}
-		}
-
-		// Stop and destroy old container
-		ctx.info("Stopping and destroying old container CT %d...", stack.CTID)
-		if err := e.cm.Shutdown(bgCtx, stack.CTID, 30); err != nil {
-			_ = e.cm.Stop(bgCtx, stack.CTID)
-		}
-		var destroyErr error
-		for attempt := 0; attempt < 5; attempt++ {
-			if attempt > 0 {
-				time.Sleep(5 * time.Second)
-			}
-			destroyErr = e.cm.Destroy(bgCtx, stack.CTID, hasDetachedVolumes)
-			if destroyErr == nil {
-				break
-			}
-			ctx.warn("Destroy attempt %d failed: %v", attempt+1, destroyErr)
-		}
-		if destroyErr != nil {
-			ctx.log("error", "Failed to destroy old container: %v", destroyErr)
-			job.State = StateFailed
-			job.Error = fmt.Sprintf("destroy old container: %v", destroyErr)
-			now := time.Now()
-			job.UpdatedAt = now
-			job.CompletedAt = &now
-			e.store.UpdateJob(job)
+			ctx.log("error", "%v", err)
+			ctx.finish(StateFailed, err.Error())
 			return
 		}
-		ctx.info("Old container destroyed successfully")
-		time.Sleep(3 * time.Second)
+		stack.CTID = 0
+		stack.Status = "error"
+		if err := e.store.UpdateStack(stack); err != nil {
+			ctx.warn("Could not record that the old container is gone: %v", err)
+		}
 	}
 
 	// Re-run the full stack install pipeline (reuses hwAddr via the installContext)
-	// We need to inject hwAddr into the stack create step — done via installContext
 	e.runStackInstallWithHWAddr(bgCtx, job, stack, manifests, ctx.hwAddr)
-
-	// If the pipeline failed after we already destroyed the old container,
-	// mark the stack as error so the UI doesn't show a ghost "running" stack.
 	if job.State == StateFailed {
-		stack.Status = "error"
-		stack.CTID = 0
-		e.store.UpdateStack(stack)
+		ctx.warn("The old container was destroyed and the replacement failed; the stack is marked as error")
 	}
 }
 
@@ -2330,28 +2174,29 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		Tags:         buildTags("appstore;stack;managed", job.ExtraTags),
 	}
 
-	for _, mp := range job.MountPoints {
-		mpStorage := mp.Storage
-		if mpStorage == "" {
-			mpStorage = job.Storage
-		}
-		opts.MountPoints = append(opts.MountPoints, MountPointOption{
-			Index: mp.Index, Type: mp.Type, MountPath: mp.MountPath,
-			Storage: mpStorage, SizeGB: mp.SizeGB, VolumeID: mp.VolumeID,
-			HostPath: mp.HostPath, ReadOnly: mp.ReadOnly,
-		})
-	}
+	// Bind mounts are applied after creation, as in a fresh stack install.
+	createMounts, bindMounts := stackMountOptions(job)
+	opts.MountPoints = createMounts
 
 	ctx.info("Creating container %d (template=%s, %d cores, %d MB, %d GB)", ctid, template, opts.Cores, opts.MemoryMB, opts.RootFSSize)
 	if hwAddr != "" {
 		ctx.info("Using preserved MAC address: %s", hwAddr)
 	}
-	if err := e.cm.Create(bgCtx, opts); err != nil {
+	if err := e.cm.Create(context.WithoutCancel(bgCtx), opts); err != nil {
 		e.ctidMu.Unlock()
+		ctx.warn("Creating CT %d failed; Proxmox may have left a partial container. It will not be destroyed automatically.", ctid)
 		ctx.failJob("create_container: %v", err)
 		return
 	}
 	e.ctidMu.Unlock()
+	if err := ctx.recordCreated(ctid); err != nil {
+		ctx.failJob("create_container: %v", err)
+		return
+	}
+	if err := e.applyBindMounts(ctid, job.Unprivileged, bindMounts, ctx.info, ctx.warn); err != nil {
+		ctx.failJob("%v", err)
+		return
+	}
 
 	// Aggregate GPU devices from all app manifests in the stack
 	var allStackDevices []DevicePassthrough
@@ -2371,7 +2216,8 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 			}
 		}
 	}
-	job.Devices = allStackDevices // Update job's devices
+	// Keep the stack's saved devices and add the manifests' GPU devices.
+	job.Devices = mergeDevices(job.Devices, allStackDevices)
 
 	// Filter devices against allowed list when policy is allowlist
 	if len(job.Devices) > 0 && e.cfg.GPU.Policy == config.GPUPolicyAllowlist {
@@ -2405,9 +2251,20 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		}
 	}
 
+	if bgCtx.Err() != nil {
+		ctx.warn("Job cancelled by user")
+		e.cleanupCancelledJob(ctx)
+		return
+	}
+
 	// Start container
 	ctx.transition(StateStartContainer)
 	if err := e.cm.Start(bgCtx, ctid); err != nil {
+		if bgCtx.Err() != nil {
+			ctx.warn("Job cancelled by user")
+			e.cleanupCancelledJob(ctx)
+			return
+		}
 		ctx.failJob("start_container: %v", err)
 		return
 	}
@@ -2480,6 +2337,11 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	allOutputs := make(map[string]string)
 
 	for i, app := range apps {
+		if bgCtx.Err() != nil {
+			ctx.warn("Job cancelled by user before provisioning %s", app.AppName)
+			e.cleanupCancelledJob(ctx)
+			return
+		}
 		manifest := manifests[i]
 		apps[i].Status = "provisioning"
 		ctx.info("[%d/%d] Provisioning: %s", i+1, len(apps), app.AppName)
@@ -2555,6 +2417,7 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		}
 
 		apps[i].Status = "completed"
+		apps[i].AppVersion = manifest.Version
 		apps[i].Outputs = appOutputs
 		for k, v := range appOutputs {
 			allOutputs[app.AppID+"."+k] = v
@@ -2580,21 +2443,48 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	}
 
 	job.Outputs = allOutputs
-	ctx.transition(StateCompleted)
-	now := time.Now()
-	ctx.job.CompletedAt = &now
-	e.store.UpdateJob(ctx.job)
 
-	// Update existing stack record
-	stack.CTID = ctid
-	stack.Status = "running"
-	stack.Bridge = job.Bridge
-	stack.Cores = job.Cores
-	stack.MemoryMB = job.MemoryMB
-	stack.DiskGB = job.DiskGB
-	stack.Apps = apps
-	stack.MountPoints = job.MountPoints
-	e.store.UpdateStack(stack)
+	if bgCtx.Err() != nil {
+		ctx.warn("Job cancelled by user")
+		e.cleanupCancelledJob(ctx)
+		return
+	}
+	// A rebuild is only a success if every member was provisioned; otherwise
+	// the replacement is removed and the stack stays marked as error.
+	var failed []string
+	for _, a := range apps {
+		if a.Status != "completed" {
+			failed = append(failed, fmt.Sprintf("%s (%s)", a.AppID, a.Error))
+		}
+	}
+	if len(failed) > 0 {
+		ctx.failJob("provisioning failed for: %s", strings.Join(failed, ", "))
+		return
+	}
+
+	// Record the job result and the updated stack in one transaction.
+	updated := *stack
+	updated.CTID = ctid
+	updated.Status = "running"
+	updated.Bridge = job.Bridge
+	updated.Cores = job.Cores
+	updated.MemoryMB = job.MemoryMB
+	updated.DiskGB = job.DiskGB
+	updated.Apps = apps
+	updated.MountPoints = job.MountPoints
+	updated.Devices = job.Devices
+	now := time.Now()
+	job.State = StateCompleted
+	job.UpdatedAt = now
+	job.CompletedAt = &now
+	if err := e.store.CommitJobAndStack(job, &updated); err != nil {
+		ctx.log("error", "CT %d is provisioned and running, but saving the result failed: %v. "+
+			"The container is left in place; the stack record still describes the old state.", ctid, err)
+		ctx.finish(StateFailed, fmt.Sprintf("saving result: %v (CT %d left running)", err, ctid))
+		return
+	}
+	*stack = updated
+	ctx.info("State: %s", StateCompleted)
 
 	ctx.info("Stack edit complete! %s CT %d recreated with preserved MAC address.", stack.Name, ctid)
 }

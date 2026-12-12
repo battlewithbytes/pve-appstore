@@ -54,6 +54,9 @@ func (m *mockCM) GetIP(ctid int) (string, error)              { return "10.0.0.1
 func (m *mockCM) GetConfig(ctx context.Context, ctid int) (map[string]interface{}, error) {
 	return map[string]interface{}{}, nil
 }
+func (m *mockCM) GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error) {
+	return map[string]interface{}{}, nil
+}
 func (m *mockCM) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
 	return nil
 }

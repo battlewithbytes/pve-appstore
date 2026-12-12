@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { LoginForm, LoginModal } from './LoginModal'
+import { LoginForm, LoginModal, TestInstallModal } from './LoginModal'
 
 // Mock the api module
 vi.mock('../api', () => ({
@@ -132,5 +132,28 @@ describe('LoginModal', () => {
     fireEvent.keyDown(window, { key: 'Enter' })
     fireEvent.keyDown(window, { key: 'a' })
     expect(mockOnClose).not.toHaveBeenCalled()
+  })
+})
+
+describe('TestInstallModal', () => {
+  const base = { id: 'x', name: 'X' }
+
+  it('refuses to replace an install with managed volumes', () => {
+    const onConfirm = vi.fn()
+    const app = { ...base, volumes: [{ name: 'data', type: 'volume' }] } as never
+    render(<TestInstallModal app={app} ctid={150} onConfirm={onConfirm} onClose={vi.fn()} />)
+    expect(screen.getByRole('alert').textContent).toMatch(/refused/)
+    const button = screen.getByRole('button', { name: 'Replace & Install' })
+    expect(button).toBeDisabled()
+    fireEvent.click(button)
+    expect(onConfirm).not.toHaveBeenCalled()
+  })
+
+  it('allows replacing an install with only bind mounts', () => {
+    const onConfirm = vi.fn()
+    const app = { ...base, volumes: [{ name: 'media', type: 'bind' }] } as never
+    render(<TestInstallModal app={app} ctid={150} onConfirm={onConfirm} onClose={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Replace & Install' }))
+    expect(onConfirm).toHaveBeenCalledWith([])
   })
 })
