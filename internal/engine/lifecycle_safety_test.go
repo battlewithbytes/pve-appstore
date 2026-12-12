@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -153,14 +154,14 @@ func TestPVEFakeDetachThenDestroyFreesVolume(t *testing.T) {
 	f := newPVEFake()
 	vol := "fast-pool:subvol-114-disk-1"
 	f.addCT(114, false, map[string]string{"mp0": vol + ",mp=/data"})
-	if err := f.DetachMountPoints(nil, 114, []int{0}); err != nil {
+	if err := f.DetachMountPoints(context.Background(), 114, []int{0}); err != nil {
 		t.Fatal(err)
 	}
-	cfg, _ := f.GetConfig(nil, 114)
+	cfg, _ := f.GetConfig(context.Background(), 114)
 	if cfg["unused0"] != vol {
 		t.Fatalf("detach should leave unused0=%s, config=%v", vol, cfg)
 	}
-	if err := f.Destroy(nil, 114, true); err != nil {
+	if err := f.Destroy(context.Background(), 114, true); err != nil {
 		t.Fatal(err)
 	}
 	if f.volumeExists(vol) {

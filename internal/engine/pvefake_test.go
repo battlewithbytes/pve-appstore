@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -356,15 +355,3 @@ func (f *pveFake) ListOSTemplates(ctx context.Context) ([]OSTemplate, error) {
 	return nil, nil
 }
 func (f *pveFake) ListPCIDevices(ctx context.Context) ([]PCIDevice, error) { return nil, nil }
-
-// sortedVolumes is a debugging aid for failure messages.
-func (f *pveFake) sortedVolumes() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for v := range f.volumes {
-		out = append(out, v)
-	}
-	sort.Strings(out)
-	return out
-}
