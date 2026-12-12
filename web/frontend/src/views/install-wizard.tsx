@@ -319,7 +319,7 @@ export function InstallWizard({ app, onClose, replaceExisting, keepVolumes, exis
       if (cpuPin.trim()) req.cpu_pin = cpuPin.trim()
       if (replaceExisting) {
         req.replace_existing = true
-        // The Test Install dialog the user confirmed states that the old container and its volumes are destroyed.
+        // The Test Install dialog the user confirmed states that the old container's contents are destroyed.
         req.acknowledge_data_loss = true
       }
       if (keepVolumes && keepVolumes.length > 0) req.keep_volumes = keepVolumes

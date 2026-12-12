@@ -79,6 +79,8 @@ type ContainerManager interface {
 	Push(ctid int, src, dst, perms string) error
 	GetIP(ctid int) (string, error)
 	GetConfig(ctx context.Context, ctid int) (map[string]interface{}, error)
+	// GetConfigCurrent returns the applied config without pending changes.
+	GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error)
 	UpdateConfig(ctx context.Context, ctid int, params url.Values) error
 	DetachMountPoints(ctx context.Context, ctid int, indexes []int) error
 	GetStorageInfo(ctx context.Context, storageID string) (*StorageInfo, error)
@@ -409,15 +411,10 @@ func (e *Engine) StartInstall(req InstallRequest) (*Job, error) {
 				InstallID: inst.ID,
 			}
 		}
-		var keep []MountPoint
-		for _, mp := range inst.MountPoints {
-			for _, name := range req.KeepVolumes {
-				if mp.Type == "volume" && mp.Name == name {
-					keep = append(keep, mp)
-				}
-			}
-		}
-		if err := refuseManagedVolumes("keep volumes while replacing "+inst.AppName, keep); err != nil {
+		// Replacing destroys the existing container. Until volumes can be handed
+		// to the new container, any managed volume means refusing, whether or not
+		// the caller asked to keep it.
+		if err := refuseManagedVolumes("replace "+inst.AppName, inst.MountPoints); err != nil {
 			return nil, err
 		}
 		if !req.AcknowledgeDataLoss {
@@ -706,6 +703,20 @@ func (e *Engine) PurgeInstall(installID string) error {
 // caller's acknowledgement that the data goes.
 func (e *Engine) syncUninstall(inst *Install) error {
 	bgCtx := context.Background()
+	if inst.CTID > 0 {
+		vols, gone, err := e.liveManagedVolumes(bgCtx, inst.CTID)
+		if err != nil {
+			return err
+		}
+		if len(vols) > 0 {
+			return &ErrRefused{Reason: fmt.Sprintf(
+				"CT %d has managed volume(s) %s that would be deleted with it; refusing to replace it",
+				inst.CTID, strings.Join(vols, ", "))}
+		}
+		if gone {
+			inst.CTID = 0
+		}
+	}
 	if inst.CTID > 0 {
 		if err := e.cm.Stop(bgCtx, inst.CTID); err != nil && !isContainerGone(err) {
 			fmt.Fprintf(os.Stderr, "syncUninstall: stop CTID %d: %v\n", inst.CTID, err)
@@ -1337,6 +1348,11 @@ func (e *Engine) runRebuild(bg context.Context, job *Job, inst *Install, app *ca
 	if inst.CTID > 0 {
 		ictx.transition("destroying_old_container")
 		if err := e.retireContainer(bg, inst.CTID, ictx); err != nil {
+			if errors.Is(err, errCancelledBeforeDestroy) {
+				ictx.finish(StateCancelled, "cancelled by user")
+				ictx.info("Cancelled before the existing container CT %d was touched", inst.CTID)
+				return
+			}
 			ictx.log("error", "%v", err)
 			ictx.finish(StateFailed, err.Error())
 			return
@@ -2026,6 +2042,29 @@ func (e *Engine) runStackEdit(bgCtx context.Context, job *Job, stack *Stack, man
 		}
 	}
 
+	// Checks with no side effects, before the old container is touched.
+	ctx.transition(StateValidateRequest)
+	preflight := func() error {
+		if err := validateCommonInputs(job.Hostname, job.Bridge, job.IPAddress, job.MACAddress, job.EnvVars, job.Devices); err != nil {
+			return err
+		}
+		for _, m := range manifests {
+			if err := ValidateExtraConfig(m.LXC.ExtraConfig); err != nil {
+				return fmt.Errorf("extra LXC config for %s: %w", m.ID, err)
+			}
+		}
+		return stepValidatePlacement(ctx)
+	}
+	if err := preflight(); err != nil {
+		if bgCtx.Err() != nil {
+			ctx.finish(StateCancelled, "cancelled by user")
+		} else {
+			ctx.log("error", "Failed preflight: %v", err)
+			ctx.finish(StateFailed, fmt.Sprintf("preflight: %v", err))
+		}
+		ctx.info("The existing container CT %d was not touched", stack.CTID)
+		return
+	}
 	if bgCtx.Err() != nil {
 		ctx.finish(StateCancelled, "cancelled by user")
 		ctx.info("Cancelled before the existing container CT %d was touched", stack.CTID)
@@ -2035,6 +2074,11 @@ func (e *Engine) runStackEdit(bgCtx context.Context, job *Job, stack *Stack, man
 	if stack.CTID > 0 {
 		ctx.transition("destroying_old_container")
 		if err := e.retireContainer(bgCtx, stack.CTID, ctx); err != nil {
+			if errors.Is(err, errCancelledBeforeDestroy) {
+				ctx.finish(StateCancelled, "cancelled by user")
+				ctx.info("Cancelled before the existing container CT %d was touched", stack.CTID)
+				return
+			}
 			ctx.log("error", "%v", err)
 			ctx.finish(StateFailed, err.Error())
 			return
@@ -2176,7 +2220,8 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 			}
 		}
 	}
-	job.Devices = allStackDevices // Update job's devices
+	// Keep the stack's saved devices and add the manifests' GPU devices.
+	job.Devices = mergeDevices(job.Devices, allStackDevices)
 
 	// Filter devices against allowed list when policy is allowlist
 	if len(job.Devices) > 0 && e.cfg.GPU.Policy == config.GPUPolicyAllowlist {
@@ -2210,9 +2255,20 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		}
 	}
 
+	if bgCtx.Err() != nil {
+		ctx.warn("Job cancelled by user")
+		e.cleanupCancelledJob(ctx)
+		return
+	}
+
 	// Start container
 	ctx.transition(StateStartContainer)
 	if err := e.cm.Start(bgCtx, ctid); err != nil {
+		if bgCtx.Err() != nil {
+			ctx.warn("Job cancelled by user")
+			e.cleanupCancelledJob(ctx)
+			return
+		}
 		ctx.failJob("start_container: %v", err)
 		return
 	}
@@ -2285,6 +2341,11 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	allOutputs := make(map[string]string)
 
 	for i, app := range apps {
+		if bgCtx.Err() != nil {
+			ctx.warn("Job cancelled by user before provisioning %s", app.AppName)
+			e.cleanupCancelledJob(ctx)
+			return
+		}
 		manifest := manifests[i]
 		apps[i].Status = "provisioning"
 		ctx.info("[%d/%d] Provisioning: %s", i+1, len(apps), app.AppName)
@@ -2360,6 +2421,7 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		}
 
 		apps[i].Status = "completed"
+		apps[i].AppVersion = manifest.Version
 		apps[i].Outputs = appOutputs
 		for k, v := range appOutputs {
 			allOutputs[app.AppID+"."+k] = v
@@ -2385,6 +2447,24 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	}
 
 	job.Outputs = allOutputs
+
+	if bgCtx.Err() != nil {
+		ctx.warn("Job cancelled by user")
+		e.cleanupCancelledJob(ctx)
+		return
+	}
+	// A rebuild is only a success if every member was provisioned; otherwise
+	// the replacement is removed and the stack stays marked as error.
+	var failed []string
+	for _, a := range apps {
+		if a.Status != "completed" {
+			failed = append(failed, fmt.Sprintf("%s (%s)", a.AppID, a.Error))
+		}
+	}
+	if len(failed) > 0 {
+		ctx.failJob("provisioning failed for: %s", strings.Join(failed, ", "))
+		return
+	}
 
 	// Record the job result and the updated stack in one transaction.
 	updated := *stack

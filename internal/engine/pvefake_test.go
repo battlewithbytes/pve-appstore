@@ -40,8 +40,10 @@ type pveFake struct {
 }
 
 type fakeCT struct {
-	running bool
-	config  map[string]string
+	running       bool
+	config        map[string]string // applied config (what destroy acts on)
+	pending       map[string]string // pending additions/changes
+	pendingDelete map[string]bool   // keys whose deletion is pending
 }
 
 var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
@@ -58,7 +60,8 @@ func (f *pveFake) record(format string, args ...interface{}) {
 func (f *pveFake) addCT(ctid int, running bool, cfg map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := &fakeCT{running: running, config: map[string]string{"net0": "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:00:00:01,ip=dhcp"}}
+	c := &fakeCT{running: running, config: map[string]string{"net0": "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:00:00:01,ip=dhcp"},
+		pending: map[string]string{}, pendingDelete: map[string]bool{}}
 	for k, v := range cfg {
 		c.config[k] = v
 		if src := strings.SplitN(v, ",", 2)[0]; !strings.HasPrefix(src, "/") {
@@ -113,7 +116,8 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 	if f.cts[opts.CTID] != nil {
 		return fmt.Errorf("CT %d already exists", opts.CTID)
 	}
-	c := &fakeCT{config: map[string]string{"rootfs": fmt.Sprintf("%s:subvol-%d-disk-0", opts.Storage, opts.CTID)}}
+	c := &fakeCT{config: map[string]string{"rootfs": fmt.Sprintf("%s:subvol-%d-disk-0", opts.Storage, opts.CTID)},
+		pending: map[string]string{}, pendingDelete: map[string]bool{}}
 	f.volumes[c.config["rootfs"]] = true
 	for _, mp := range opts.MountPoints {
 		key := fmt.Sprintf("mp%d", mp.Index)
@@ -172,14 +176,16 @@ func (f *pveFake) Destroy(ctx context.Context, ctid int, keepVolumes ...bool) er
 	// destroy_lxc_container: free every owned volume referenced by the config,
 	// unused entries included. keepVolumes (destroy-unreferenced-disks=0) only
 	// controls an extra scan and does not change this.
-	for k, v := range c.config {
-		if k != "rootfs" && !volumeKeyRe.MatchString(k) {
-			continue
-		}
-		src := strings.SplitN(v, ",", 2)[0]
-		if m := fakeVolRe.FindStringSubmatch(src); m != nil {
-			if owner, _ := strconv.Atoi(m[1]); owner == ctid {
-				delete(f.volumes, src)
+	for _, section := range []map[string]string{c.config, c.pending} {
+		for k, v := range section {
+			if k != "rootfs" && !volumeKeyRe.MatchString(k) {
+				continue
+			}
+			src := strings.SplitN(v, ",", 2)[0]
+			if m := fakeVolRe.FindStringSubmatch(src); m != nil {
+				if owner, _ := strconv.Atoi(m[1]); owner == ctid {
+					delete(f.volumes, src)
+				}
 			}
 		}
 	}
@@ -240,6 +246,26 @@ func (f *pveFake) GetConfig(ctx context.Context, ctid int) (map[string]interface
 	if c == nil {
 		return nil, gone(ctid)
 	}
+	// Like PVE's default /config: pending values overlaid, pending deletes hidden.
+	out := make(map[string]interface{}, len(c.config))
+	for k, v := range c.config {
+		if !c.pendingDelete[k] {
+			out[k] = v
+		}
+	}
+	for k, v := range c.pending {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (f *pveFake) GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.cts[ctid]
+	if c == nil {
+		return nil, gone(ctid)
+	}
 	out := make(map[string]interface{}, len(c.config))
 	for k, v := range c.config {
 		out[k] = v
@@ -260,6 +286,9 @@ func (f *pveFake) DetachMountPoints(ctx context.Context, ctid int, indexes []int
 		return gone(ctid)
 	}
 	if c.running {
+		for _, idx := range indexes {
+			c.pendingDelete[fmt.Sprintf("mp%d", idx)] = true
+		}
 		return nil
 	}
 	for _, idx := range indexes {

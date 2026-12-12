@@ -80,9 +80,9 @@ export function TestInstallModal({ app, ctid, onConfirm, onClose }: { app: AppDe
             <div className="flex items-start gap-3 p-3 rounded-lg bg-red-500/5 border border-red-500/20">
               <span className="text-red-400 text-lg mt-0.5">&#10005;</span>
               <div>
-                <div className="text-sm font-semibold text-red-400 mb-0.5">Managed volumes destroyed</div>
-                <div className="text-xs text-text-muted">
-                  {managedVolumes.map(v => v.name).join(', ')} will be deleted with the container and recreated empty. Proxmox deletes a container's data volumes when the container is destroyed, so they can't be kept yet.
+                <div className="text-sm font-semibold text-red-400 mb-0.5">Can't replace yet</div>
+                <div className="text-xs text-text-muted" role="alert">
+                  This install has managed volumes ({managedVolumes.map(v => v.name).join(', ')}). Proxmox deletes them when the container is destroyed, so replacing it is refused to protect that data. Uninstall it first if the data can go.
                 </div>
               </div>
             </div>
@@ -109,7 +109,7 @@ export function TestInstallModal({ app, ctid, onConfirm, onClose }: { app: AppDe
 
         <div className="flex gap-3 justify-end">
           <button onClick={onClose} className="px-5 py-2.5 text-sm font-semibold border border-border rounded-lg cursor-pointer text-text-secondary bg-transparent hover:border-text-secondary transition-colors font-mono">Cancel</button>
-          <button onClick={() => onConfirm([])} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-yellow-400 text-bg-primary hover:shadow-[0_0_20px_rgba(250,204,21,0.3)] transition-all font-mono">Replace &amp; Install</button>
+          <button onClick={() => onConfirm([])} disabled={managedVolumes.length > 0} className="px-5 py-2.5 text-sm font-semibold border-none rounded-lg cursor-pointer bg-yellow-400 text-bg-primary hover:shadow-[0_0_20px_rgba(250,204,21,0.3)] transition-all font-mono disabled:opacity-50 disabled:cursor-not-allowed">Replace &amp; Install</button>
         </div>
       </div>
     </div>

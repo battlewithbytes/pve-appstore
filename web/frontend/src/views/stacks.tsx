@@ -32,7 +32,9 @@ export function StackEditDialog({ detail, isRunning, onConfirm, onCancel }: {
   }
 
   const buildRequest = (): EditRequest => {
-    const req: EditRequest = {}
+    // The dialog tells the user the container contents are destroyed, so the
+    // request carries that acknowledgement.
+    const req: EditRequest = { acknowledge_data_loss: true }
     if (Number(cores) !== detail.cores) req.cores = Number(cores)
     if (Number(memoryMB) !== detail.memory_mb) req.memory_mb = Number(memoryMB)
     if (Number(diskGB) !== detail.disk_gb) req.disk_gb = Number(diskGB)
@@ -79,9 +81,11 @@ export function StackEditDialog({ detail, isRunning, onConfirm, onCancel }: {
           </div>
         </div>
 
-        <p className="text-xs text-text-muted mb-4 font-mono">
-          Data volumes and MAC address (IP) will be preserved.
-        </p>
+        <div className="mb-4 p-2.5 bg-status-error/10 border border-status-error/30 rounded text-status-error text-xs font-mono" role="alert">
+          Applying changes destroys CT {detail.ctid} and builds a new one. Everything stored inside the
+          container (databases, settings, files outside bind mounts) is lost. Bind-mounted host folders
+          and the MAC address (IP) are kept. Stacks with managed data volumes cannot be edited yet.
+        </div>
 
         <div className="flex gap-3 justify-end">
           <button onClick={onCancel} className="px-5 py-2.5 text-sm font-semibold border border-border rounded-lg cursor-pointer text-text-secondary bg-transparent hover:border-text-secondary transition-colors font-mono">Cancel</button>

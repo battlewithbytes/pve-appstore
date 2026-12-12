@@ -122,6 +122,10 @@ func (m *Manager) GetConfig(ctx context.Context, ctid int) (map[string]interface
 	return m.client.GetConfig(ctx, ctid)
 }
 
+func (m *Manager) GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error) {
+	return m.client.GetConfigCurrent(ctx, ctid)
+}
+
 func (m *Manager) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
 	return m.client.UpdateConfig(ctx, ctid, params)
 }

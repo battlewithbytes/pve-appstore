@@ -56,7 +56,7 @@ export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: 
       setShowEditDialog(false)
       try {
         // The edit dialog states that the stack's container is rebuilt.
-        const j = await api.editStack(detail.id, { ...req, acknowledge_data_loss: true })
+        const j = await api.editStack(detail.id, req)
         window.location.hash = `#/job/${j.id}`
       } catch (e: unknown) {
         alert(e instanceof Error ? e.message : 'Edit failed')

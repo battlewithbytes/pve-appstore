@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -108,26 +109,68 @@ func (e *Engine) destroyWithRetry(ctx context.Context, ctid int, warn func(strin
 	return err
 }
 
-// retireContainer stops and destroys the container an install is being rebuilt
-// from. It re-reads the live config first and refuses if any managed volume is
-// still attached or unused, so data the install record does not know about
-// (or that a caller forgot to check) is never freed by a rebuild.
-func (e *Engine) retireContainer(jobCtx context.Context, ctid int, ictx *installContext) error {
-	ctx := context.WithoutCancel(jobCtx)
-	cfg, err := e.cm.GetConfig(ctx, ctid)
+// errCancelledBeforeDestroy reports that a job was cancelled while preparing
+// to destroy a container, before anything was destroyed.
+var errCancelledBeforeDestroy = errors.New("cancelled before the container was touched")
+
+// liveManagedVolumes lists every storage volume that destroying ctid would
+// free: those in the applied config and those in the pending view (pending
+// additions), so a pending deletion cannot hide a volume that is still
+// attached. gone reports that the container no longer exists.
+func (e *Engine) liveManagedVolumes(ctx context.Context, ctid int) (vols []string, gone bool, err error) {
+	current, err := e.cm.GetConfigCurrent(ctx, ctid)
 	if err != nil {
 		if isContainerGone(err) {
-			ictx.warn("Old container %d no longer exists", ctid)
-			return nil
+			return nil, true, nil
 		}
-		return fmt.Errorf("reading config of CT %d before destroy: %w", ctid, err)
+		return nil, false, fmt.Errorf("reading current config of CT %d: %w", ctid, err)
 	}
-	if vols := configManagedVolumes(cfg); len(vols) > 0 {
+	pending, err := e.cm.GetConfig(ctx, ctid)
+	if err != nil {
+		if isContainerGone(err) {
+			return nil, true, nil
+		}
+		return nil, false, fmt.Errorf("reading pending config of CT %d: %w", ctid, err)
+	}
+	seen := map[string]bool{}
+	for _, v := range append(configManagedVolumes(current), configManagedVolumes(pending)...) {
+		if !seen[v] {
+			seen[v] = true
+			vols = append(vols, v)
+		}
+	}
+	sort.Strings(vols)
+	return vols, false, nil
+}
+
+// retireContainer stops and destroys the container an install is being rebuilt
+// from. It re-reads the live config first and refuses if any managed volume is
+// attached, unused or pending, so data the install record does not know about
+// is never freed by a rebuild. The job can be cancelled up to the moment the
+// first destructive call is made; returns errCancelledBeforeDestroy then.
+func (e *Engine) retireContainer(jobCtx context.Context, ctid int, ictx *installContext) error {
+	vols, gone, err := e.liveManagedVolumes(jobCtx, ctid)
+	if jobCtx.Err() != nil {
+		return errCancelledBeforeDestroy
+	}
+	if err != nil {
+		return fmt.Errorf("before destroy: %w", err)
+	}
+	if gone {
+		ictx.warn("Old container %d no longer exists", ctid)
+		return nil
+	}
+	if len(vols) > 0 {
 		return &ErrRefused{Reason: fmt.Sprintf(
 			"CT %d has managed volume(s) %s that would be deleted with it; refusing to destroy it",
 			ctid, strings.Join(vols, ", "))}
 	}
 
+	// Last cancellation point. From here on the destroy runs to completion.
+	if jobCtx.Err() != nil {
+		return errCancelledBeforeDestroy
+	}
+	ctx := context.WithoutCancel(jobCtx)
 	ictx.info("Stopping and destroying old container CT %d...", ctid)
 	if err := e.cm.Shutdown(ctx, ctid, 30); err != nil {
 		_ = e.cm.Stop(ctx, ctid)
@@ -246,3 +289,20 @@ var preflightSteps = installSteps[:3]
 
 // createSteps are the remaining steps, from CTID allocation on.
 var createSteps = installSteps[3:]
+
+// mergeDevices returns saved followed by any added device whose path is not
+// already present, so a rebuild keeps user-configured devices.
+func mergeDevices(saved, added []DevicePassthrough) []DevicePassthrough {
+	out := append([]DevicePassthrough(nil), saved...)
+	seen := make(map[string]bool, len(out))
+	for _, d := range out {
+		seen[d.Path] = true
+	}
+	for _, d := range added {
+		if !seen[d.Path] {
+			seen[d.Path] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}

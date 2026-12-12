@@ -185,6 +185,10 @@ func stepValidateRequest(ctx *installContext) error {
 		}
 	}
 
+	if err := validateCommonInputs(ctx.job.Hostname, ctx.job.Bridge, ctx.job.IPAddress, ctx.job.MACAddress, ctx.job.EnvVars, ctx.job.Devices); err != nil {
+		return err
+	}
+
 	ctx.info("Request validated for app %s", ctx.job.AppID)
 	return nil
 }
@@ -340,6 +344,11 @@ func CountPinnedCPUs(pin string) int {
 func stepValidateManifest(ctx *installContext) error {
 	if err := ctx.manifest.Validate(); err != nil {
 		return fmt.Errorf("manifest validation: %w", err)
+	}
+	// Checked again when the container is configured; checking here keeps a
+	// rebuild from destroying the old container for a recipe that cannot work.
+	if err := ValidateExtraConfig(ctx.manifest.LXC.ExtraConfig); err != nil {
+		return fmt.Errorf("extra LXC config: %w", err)
 	}
 	ctx.info("Manifest validated: %s v%s", ctx.manifest.Name, ctx.manifest.Version)
 	return nil
