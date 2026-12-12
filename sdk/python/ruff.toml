@@ -1,0 +1,9 @@
+# Ruff configuration for the Python SDK (`make lint-python`).
+# Start with the error-class rules only: syntax/import errors (E9), statement
+# mistakes (E7), import placement (E4) and pyflakes (F: undefined names,
+# unused imports/variables). Existing findings are tracked in
+# scripts/lint/baselines/ruff.txt so only new ones fail.
+target-version = "py311"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]
