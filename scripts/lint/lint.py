@@ -98,9 +98,14 @@ def tracked(pattern):
 # --- producers: each returns a Counter of finding keys ----------------------
 
 def gofmt_findings():
+    gofmt = os.environ.get("GOFMT", "gofmt")
     found = collections.Counter()
     for f in tracked("*.go"):
-        diff = run(["gofmt", "-d", f], (0,)).stdout
+        # Newer gofmt exits 1 when -d prints a diff, older ones exit 0.
+        p = run([gofmt, "-d", f], (0, 1))
+        diff = p.stdout
+        if p.returncode == 1 and not diff.strip():
+            raise ToolError(f"gofmt -d {f} exited 1 without a diff")
         changed = sum(
             1 for ln in diff.splitlines()
             if ln[:1] in "+-" and not ln.startswith(("+++", "---"))

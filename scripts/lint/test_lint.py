@@ -82,6 +82,19 @@ class LintRunnerTest(unittest.TestCase):
                 with self.assertRaises(lint.ToolError):
                     lint.staticcheck_findings()
 
+    def test_gofmt_exit_status(self):
+        diff = "--- a.go.orig\n+++ a.go\n@@ -1 +1 @@\n-x  := 1\n+x := 1\n"
+        with mock.patch.object(lint, "tracked", lambda pattern: ["a.go"]):
+            for code in (0, 1):  # older and newer gofmt report a diff differently
+                exe = fake_tool(self.dir, f"gofmt{code}", diff, code)
+                with self.subTest(code=code), mock.patch.dict(os.environ, {"GOFMT": exe}):
+                    self.assertEqual(lint.gofmt_findings(), collections.Counter({"a.go": 2}))
+            for name, (out, code, err) in {"silent-1": ("", 1, ""), "exit-2": ("", 2, "a.go:1: syntax error"), "stderr": (diff, 0, "warning")}.items():
+                exe = fake_tool(self.dir, f"gofmt-{name}", out, code, err)
+                with self.subTest(name), mock.patch.dict(os.environ, {"GOFMT": exe}):
+                    with self.assertRaises(lint.ToolError):
+                        lint.gofmt_findings()
+
     def test_failed_update_leaves_every_baseline_unchanged(self):
         baselines = self.dir / "baselines"
         baselines.mkdir()
