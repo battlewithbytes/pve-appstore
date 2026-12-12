@@ -6,6 +6,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -285,5 +286,78 @@ func TestStackEditMemberFailureIsNotSuccess(t *testing.T) {
 	st, _ := reopen(t, dir).GetStack("review-stack")
 	if st.Status != "error" || st.CTID != 0 {
 		t.Fatalf("stack %s/CT %d, want error/0", st.Status, st.CTID)
+	}
+}
+
+// Review round 2.
+
+type bridgeInventoryDown struct{ *pveFake }
+
+func (f bridgeInventoryDown) ListBridges(context.Context) ([]BridgeInfo, error) {
+	return nil, errors.New("network inventory unavailable")
+}
+
+func TestBridgeLookupFailureStopsRebuildBeforeDestroy(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	e := newSafetyEngine(t, t.TempDir(), f)
+	e.cm = bridgeInventoryDown{f}
+	seedInstall(t, e, helloInstall(150))
+	snap, err := e.Update("inst-hello", ReinstallRequest{Bridge: "vmbr9", AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if j := waitJob(t, e, snap.ID); j.State != StateFailed || !strings.Contains(j.Error, "cannot verify bridge") {
+		t.Fatalf("job %s %q", j.State, j.Error)
+	}
+	if !f.exists(150) || len(f.called("destroy")) != 0 {
+		t.Fatalf("old CT touched: %v", f.called(""))
+	}
+}
+
+func TestBridgeLookupFailureStopsStackEditBeforeDestroy(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	e := newSafetyEngine(t, t.TempDir(), f)
+	e.cm = bridgeInventoryDown{f}
+	reviewStack(t, e)
+	snap, err := e.EditStack("review-stack", EditRequest{Bridge: "vmbr9", AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("EditStack: %v", err)
+	}
+	if j := waitJob(t, e, snap.ID); j.State != StateFailed {
+		t.Fatalf("job %s %q", j.State, j.Error)
+	}
+	if !f.exists(150) || len(f.called("destroy")) != 0 {
+		t.Fatalf("old stack CT touched: %v", f.called(""))
+	}
+}
+
+func TestStackEditReappliesBindMountsAfterCreate(t *testing.T) {
+	f := newPVEFake()
+	hostPath := t.TempDir()
+	f.addCT(150, true, map[string]string{"mp0": hostPath + ",mp=/data"})
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	s := reviewStack(t, e)
+	s.MountPoints = []MountPoint{{Index: 0, Name: "data", Type: "bind", HostPath: hostPath, MountPath: "/data"}}
+	if err := e.store.UpdateStack(s); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := e.EditStack(s.ID, EditRequest{Cores: 2, AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("EditStack: %v", err)
+	}
+	job := waitJob(t, e, snap.ID)
+	if job.State != StateCompleted {
+		t.Fatalf("job %s %q", job.State, job.Error)
+	}
+	cfg, _ := f.GetConfigCurrent(context.Background(), job.CreatedCTID)
+	if cfg["mp0"] != hostPath+",mp=/data" {
+		t.Fatalf("bind mount not re-applied on CT %d: %v", job.CreatedCTID, cfg)
+	}
+	got, _ := reopen(t, dir).GetStack(s.ID)
+	if got.CTID != job.CreatedCTID || len(got.MountPoints) != 1 || got.MountPoints[0].HostPath != hostPath {
+		t.Fatalf("stack record: CT %d mounts %+v", got.CTID, got.MountPoints)
 	}
 }

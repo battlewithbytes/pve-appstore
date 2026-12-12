@@ -46,6 +46,10 @@ func newSafetyEngine(t *testing.T, dir string, f *pveFake) *Engine {
 	oldTmp := hostTmpDir
 	hostTmpDir = t.TempDir()
 	t.Cleanup(func() { hostTmpDir = oldTmp })
+	oldMkdir, oldChown := hostMkdir, chownBindMounts
+	hostMkdir = func(string) error { return nil }
+	chownBindMounts = func([]MountPointOption, func(string, ...interface{}), func(string, ...interface{})) error { return nil }
+	t.Cleanup(func() { hostMkdir, chownBindMounts = oldMkdir, oldChown })
 	e, err := New(safetyConfig(), safetyCatalog(t), dir, f)
 	if err != nil {
 		t.Fatalf("New: %v", err)

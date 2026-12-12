@@ -375,7 +375,10 @@ func stepValidatePlacement(ctx *installContext) error {
 
 	// Verify bridge exists on the host
 	bridges, err := ctx.engine.cm.ListBridges(ctx.ctx)
-	if err == nil {
+	if err != nil {
+		return fmt.Errorf("cannot verify bridge %q: %w", ctx.job.Bridge, err)
+	}
+	{
 		found := false
 		for _, b := range bridges {
 			if b.Name == ctx.job.Bridge {

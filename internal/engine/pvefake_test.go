@@ -113,6 +113,13 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("create %d", opts.CTID)
+	// The appstore's API token is not root@pam, and PVE only lets root@pam
+	// pass host paths at create time.
+	for _, mp := range opts.MountPoints {
+		if mp.Type == "bind" {
+			return fmt.Errorf("mount point type bind is only allowed for root@pam")
+		}
+	}
 	if f.cts[opts.CTID] != nil {
 		return fmt.Errorf("CT %d already exists", opts.CTID)
 	}
@@ -334,6 +341,14 @@ func (f *pveFake) ListBridges(ctx context.Context) ([]BridgeInfo, error) {
 
 func (f *pveFake) ConfigureDevices(ctid int, devices []DevicePassthrough) error { return nil }
 func (f *pveFake) MountHostPath(ctid int, mpIndex int, hostPath, containerPath string, readOnly bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("bind %d mp%d %s", ctid, mpIndex, hostPath)
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	c.config[fmt.Sprintf("mp%d", mpIndex)] = hostPath + ",mp=" + containerPath
 	return nil
 }
 func (f *pveFake) AppendLXCConfig(ctid int, lines []string) error { return nil }

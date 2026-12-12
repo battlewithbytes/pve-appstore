@@ -2174,17 +2174,9 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 		Tags:         buildTags("appstore;stack;managed", job.ExtraTags),
 	}
 
-	for _, mp := range job.MountPoints {
-		mpStorage := mp.Storage
-		if mpStorage == "" {
-			mpStorage = job.Storage
-		}
-		opts.MountPoints = append(opts.MountPoints, MountPointOption{
-			Index: mp.Index, Type: mp.Type, MountPath: mp.MountPath,
-			Storage: mpStorage, SizeGB: mp.SizeGB, VolumeID: mp.VolumeID,
-			HostPath: mp.HostPath, ReadOnly: mp.ReadOnly,
-		})
-	}
+	// Bind mounts are applied after creation, as in a fresh stack install.
+	createMounts, bindMounts := stackMountOptions(job)
+	opts.MountPoints = createMounts
 
 	ctx.info("Creating container %d (template=%s, %d cores, %d MB, %d GB)", ctid, template, opts.Cores, opts.MemoryMB, opts.RootFSSize)
 	if hwAddr != "" {
@@ -2199,6 +2191,10 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	e.ctidMu.Unlock()
 	if err := ctx.recordCreated(ctid); err != nil {
 		ctx.failJob("create_container: %v", err)
+		return
+	}
+	if err := e.applyBindMounts(ctid, job.Unprivileged, bindMounts, ctx.info, ctx.warn); err != nil {
+		ctx.failJob("%v", err)
 		return
 	}
 
