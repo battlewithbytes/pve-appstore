@@ -1,0 +1,8 @@
+sdk/python/appstore/extract_docs.py: E741 Ambiguous variable name: `l`
+sdk/python/appstore/logging.py: F401 [*] `sys` imported but unused
+sdk/python/appstore/runner.py: F541 [*] f-string without any placeholders
+sdk/python/tests/test_base.py: E401 [*] Multiple imports on one line
+sdk/python/tests/test_base.py: F401 [*] `unittest.mock.call` imported but unused
+sdk/python/tests/test_inputs.py: F401 [*] `pytest` imported but unused
+sdk/python/tests/test_new_methods.py: F841 Local variable `mf` is assigned to but never used
+sdk/python/tests/test_new_methods.py: F841 Local variable `mf` is assigned to but never used
