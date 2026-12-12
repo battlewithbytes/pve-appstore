@@ -140,12 +140,13 @@ func (e *Engine) StartStack(req StackCreateRequest) (*Job, error) {
 				volType = "volume"
 			}
 			mp := MountPoint{
-				Index:     mpIndex,
-				Name:      m.ID + "-" + vol.Name,
-				Type:      volType,
-				MountPath: vol.MountPath,
-				SizeGB:    vol.SizeGB,
-				ReadOnly:  vol.ReadOnly,
+				Index:          mpIndex,
+				Name:           m.ID + "-" + vol.Name,
+				Type:           volType,
+				MountPath:      vol.MountPath,
+				SizeGB:         vol.SizeGB,
+				ReadOnly:       vol.ReadOnly,
+				SharedHostPath: vol.SharedHostPath,
 			}
 			if volType == "volume" {
 				if hp, ok := req.BindMounts[m.ID+"-"+vol.Name]; ok && hp != "" {
@@ -822,6 +823,8 @@ func stackMountOptions(job *Job) (create, binds []MountPointOption) {
 			Index: mp.Index, Type: mp.Type, MountPath: mp.MountPath,
 			Storage: storage, SizeGB: mp.SizeGB, VolumeID: mp.VolumeID,
 			HostPath: mp.HostPath, ReadOnly: mp.ReadOnly,
+			// Shared host paths keep their ownership; see chownBindMountsForUnprivileged.
+			SharedHostPath: mp.SharedHostPath,
 		}
 		if mp.Type == "bind" {
 			binds = append(binds, opt)

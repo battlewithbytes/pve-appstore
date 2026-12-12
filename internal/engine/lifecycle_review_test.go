@@ -361,3 +361,60 @@ func TestStackEditReappliesBindMountsAfterCreate(t *testing.T) {
 		t.Fatalf("stack record: CT %d mounts %+v", got.CTID, got.MountPoints)
 	}
 }
+
+// Review round 3.
+
+func TestStackEditKeepsSharedHostPathOwnership(t *testing.T) {
+	f := newPVEFake()
+	shared, owned := t.TempDir(), t.TempDir()
+	f.addCT(150, true, map[string]string{"mp0": shared + ",mp=/src", "mp1": owned + ",mp=/data"})
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	var chowned []MountPointOption
+	chownBindMounts = func(mounts []MountPointOption, info, warn func(string, ...interface{})) error {
+		chowned = append(chowned, mounts...)
+		return nil
+	}
+	s := reviewStack(t, e)
+	s.MountPoints = []MountPoint{
+		{Index: 0, Name: "src", Type: "bind", HostPath: shared, MountPath: "/src", SharedHostPath: true},
+		{Index: 1, Name: "data", Type: "bind", HostPath: owned, MountPath: "/data"},
+	}
+	if err := e.store.UpdateStack(s); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := e.EditStack(s.ID, EditRequest{Cores: 2, AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("EditStack: %v", err)
+	}
+	if job := waitJob(t, e, snap.ID); job.State != StateCompleted {
+		t.Fatalf("job %s %q", job.State, job.Error)
+	}
+	byPath := map[string]bool{}
+	for _, m := range chowned {
+		byPath[m.HostPath] = m.SharedHostPath
+	}
+	if shared, ok := byPath[shared]; !ok || !shared {
+		t.Errorf("shared host path reached the ownership step without its flag: %+v", chowned)
+	}
+	if flag, ok := byPath[owned]; !ok || flag {
+		t.Errorf("ordinary bind mount should be chowned normally: %+v", chowned)
+	}
+	got, _ := reopen(t, dir).GetStack(s.ID)
+	if !got.MountPoints[0].SharedHostPath {
+		t.Errorf("stack record lost shared_host_path: %+v", got.MountPoints)
+	}
+}
+
+func TestStackMountRecordsKeepSharedHostPath(t *testing.T) {
+	create, binds := stackMountOptions(&Job{Storage: "fast-pool", MountPoints: []MountPoint{
+		{Index: 0, Type: "bind", HostPath: "/srv/src", MountPath: "/src", SharedHostPath: true},
+		{Index: 1, Type: "volume", MountPath: "/data", SizeGB: 1},
+	}})
+	if len(binds) != 1 || !binds[0].SharedHostPath {
+		t.Fatalf("binds %+v", binds)
+	}
+	if len(create) != 1 || create[0].Storage != "fast-pool" {
+		t.Fatalf("create %+v", create)
+	}
+}
