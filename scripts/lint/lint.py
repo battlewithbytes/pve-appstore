@@ -102,8 +102,8 @@ def gofmt_findings():
     for f in tracked("*.go"):
         diff = run(["gofmt", "-d", f], (0,)).stdout
         changed = sum(
-            1 for l in diff.splitlines()
-            if l[:1] in "+-" and not l.startswith(("+++", "---"))
+            1 for ln in diff.splitlines()
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))
         )
         if changed:
             found[f] = changed
@@ -154,7 +154,9 @@ def ruff_findings():
             path, line, code, msg = rel(d["filename"]), int(d["location"]["row"]), d["code"], d["message"]
         except (KeyError, TypeError) as e:
             raise ToolError(f"unexpected ruff finding {d!r}") from e
-        if not code:  # syntax errors carry no rule code
+        # A file ruff cannot parse is never debt: ruff 0.17 reports it as
+        # "invalid-syntax", older versions with no rule code.
+        if not code or code == "invalid-syntax" or code.startswith("E999"):
             raise ToolError(f"ruff could not parse {path}:{line}: {msg}")
         found[fingerprint(path, code, msg, line)] += 1
     if p.returncode == 1 and not found:
@@ -176,21 +178,21 @@ def load(name):
     path = baseline_path(name)
     if not path.exists():
         return found
-    for l in path.read_text().splitlines():
-        if not l.strip():
+    for ln in path.read_text().splitlines():
+        if not ln.strip():
             continue
         if name == "gofmt":
-            f, _, n = l.rpartition("\t")
+            f, _, n = ln.rpartition("\t")
             found[f] = int(n)
         else:
-            found[l] += 1
+            found[ln] += 1
     return found
 
 
 def render(name, found):
     if name == "gofmt":
         return "".join(f"{f}\t{n}\n" for f, n in sorted(found.items()))
-    return "".join(l + "\n" for l in sorted(found.elements()))
+    return "".join(ln + "\n" for ln in sorted(found.elements()))
 
 
 def show(key):
@@ -209,12 +211,12 @@ def check(name):
         total = sum(base.values())
     if fixed:
         print(f"{name}: {len(fixed)} baselined finding(s) fixed; run `make lint-baseline-update` to shrink the baseline:")
-        for l in fixed:
-            print(f"  {l}")
+        for ln in fixed:
+            print(f"  {ln}")
     if new:
         print(f"{name}: {len(new)} new finding(s):")
-        for l in new:
-            print(f"  {l}")
+        for ln in new:
+            print(f"  {ln}")
         return 1
     print(f"{name}: no new findings ({total} baselined)")
     return 0

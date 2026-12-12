@@ -8,7 +8,7 @@ LDFLAGS   := -X $(MODULE)/internal/version.Version=$(VERSION) \
              -X $(MODULE)/internal/version.Commit=$(COMMIT) \
              -X $(MODULE)/internal/version.Date=$(DATE)
 
-.PHONY: build build-helper test test-apps vet fmt lint fmt-check lint-go lint-python deadcode-report test-frontend check lint-baseline-update install deploy run-install run-serve clean deps tidy release frontend coverage race
+.PHONY: build build-helper test test-apps vet fmt lint lint-selftest fmt-check lint-go lint-python deadcode-report test-frontend check lint-baseline-update install deploy run-install run-serve clean deps tidy release frontend coverage race
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/pve-appstore/
@@ -45,7 +45,11 @@ $(STATICCHECK):
 $(DEADCODE):
 	GOBIN=$(@D) go install golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION)
 
-lint: fmt-check lint-go
+lint: lint-selftest fmt-check lint-go
+
+# Tests for the lint runner itself.
+lint-selftest:
+	@python3 -m unittest discover -s scripts/lint -p 'test_*.py' -q
 
 fmt-check:
 	@$(LINT) check gofmt
