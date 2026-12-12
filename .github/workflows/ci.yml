@@ -14,6 +14,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
+          # Use the newest 1.26 patch release, not the runner's cached one, so
+          # govulncheck is not failed by standard-library fixes we already get.
+          check-latest: true
 
       - uses: actions/setup-node@v4
         with:
