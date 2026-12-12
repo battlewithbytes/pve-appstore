@@ -31,7 +31,6 @@ const (
 // A variable only so tests can point it at a temp dir.
 var hostTmpDir = "/var/lib/pve-appstore/tmp"
 
-
 // basePackages are common utilities installed in every container before
 // provisioning runs. This prevents individual apps from needing to install
 // these basics themselves and avoids "command not found" failures for tools

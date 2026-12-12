@@ -64,12 +64,14 @@ type Job struct {
 	AppID        string            `json:"app_id"`
 	AppName      string            `json:"app_name"`
 	CTID         int               `json:"ctid,omitempty"`
+
 	// CreatedCTID is the container this job itself created: 0 until Create
 	// succeeds, -1 for jobs recorded before ownership was tracked (unknown).
 	// Cleanup, cancellation and restart recovery only ever destroy this one.
-	CreatedCTID  int               `json:"created_ctid,omitempty"`
+	CreatedCTID int `json:"created_ctid,omitempty"`
 	// InstallID is the existing install a rebuild or uninstall job acts on.
-	InstallID    string            `json:"install_id,omitempty"`
+	InstallID string `json:"install_id,omitempty"`
+
 	Node         string            `json:"node"`
 	Pool         string            `json:"pool"`
 	Storage      string            `json:"storage"`
@@ -160,6 +162,7 @@ type InstallRequest struct {
 	GPUProfile     string               `json:"gpu_profile,omitempty"`      // GPU passthrough profile
 	ReplaceExisting bool                `json:"replace_existing,omitempty"` // uninstall existing before installing
 	KeepVolumes     []string            `json:"keep_volumes,omitempty"`      // volume names to preserve when replacing
+
 	// AcknowledgeDataLoss confirms that replacing the existing install destroys
 	// its container, including everything stored in its root filesystem.
 	AcknowledgeDataLoss bool `json:"acknowledge_data_loss,omitempty"`
@@ -180,6 +183,7 @@ type ReinstallRequest struct {
 	Storage  string            `json:"storage,omitempty"`
 	Bridge   string            `json:"bridge,omitempty"`
 	Inputs   map[string]string `json:"inputs,omitempty"`
+
 	// AcknowledgeDataLoss confirms that an update destroys the current
 	// container, including everything stored in its root filesystem.
 	AcknowledgeDataLoss bool `json:"acknowledge_data_loss,omitempty"`
@@ -195,6 +199,7 @@ type EditRequest struct {
 	Inputs   map[string]string    `json:"inputs,omitempty"`
 	Devices  *[]DevicePassthrough `json:"devices,omitempty"` // nil=keep existing, non-nil=replace
 	CPUPin   *string              `json:"cpu_pin,omitempty"` // nil=keep existing, non-nil=replace
+
 	// AcknowledgeDataLoss confirms that an edit destroys the current
 	// container, including everything stored in its root filesystem.
 	AcknowledgeDataLoss bool `json:"acknowledge_data_loss,omitempty"`
