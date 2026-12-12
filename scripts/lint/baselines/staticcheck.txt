@@ -1,34 +1,34 @@
-internal/devmode/dockerfile.go: var reSed is unused (U1000)
-internal/devmode/scaffold.go: should replace loop with permPaths = append(permPaths, df.Directories...) (S1011)
-internal/devmode/scaffold.go: unnecessary use of fmt.Sprintf (S1039)
-internal/devmode/unraid.go: error strings should not be capitalized (ST1005)
-internal/devmode/unraid.go: should replace loop with permPaths = append(permPaths, df.Directories...) (S1011)
-internal/devmode/unraid.go: unnecessary use of fmt.Sprintf (S1039)
-internal/engine/security.go: calling regexp.MatchString in a loop has poor performance, consider using regexp.Compile (SA6000)
-internal/engine/store_test.go: should omit nil check; len() for nil maps is defined as zero (S1009)
-internal/installer/system_test.go: should convert s (type storage) to StorageInfo instead of using struct literal (S1016)
-internal/proxmox/templates.go: should replace this if statement with an unconditional strings.TrimPrefix (S1017)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.  (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.  (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.  (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: (*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket.Accept is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket.Accept is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket.AcceptOptions is deprecated: coder now maintains this library at https://github.com/coder/websocket.  (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket.AcceptOptions is deprecated: coder now maintains this library at https://github.com/coder/websocket.  (SA1019)
-internal/server/terminal.go: nhooyr.io/websocket.Conn is deprecated: coder now maintains this library at https://github.com/coder/websocket. (SA1019)
-test/e2e/devmode_test.go: func getSettings is unused (U1000)
-test/e2e/devmode_test.go: func waitForHash is unused (U1000)
-test/e2e/devmode_test.go: type settingsJSON is unused (U1000)
+internal/devmode/dockerfile.go	U1000	var reSed is unused	reSed = regexp.MustCompile(`^sed\s+`)
+internal/devmode/scaffold.go	S1011	should replace loop with permPaths = append(permPaths, df.Directories...)	for _, d := range df.Directories {
+internal/devmode/scaffold.go	S1039	unnecessary use of fmt.Sprintf	sb.WriteString(fmt.Sprintf("| Property | Value |\n|---|---|\n"))
+internal/devmode/unraid.go	S1011	should replace loop with permPaths = append(permPaths, df.Directories...)	for _, d := range df.Directories {
+internal/devmode/unraid.go	S1039	unnecessary use of fmt.Sprintf	sp.WriteString(fmt.Sprintf("\n # Step 4: Create systemd service\n"))
+internal/devmode/unraid.go	ST1005	error strings should not be capitalized	return nil, fmt.Errorf("Unraid XML: missing Name element")
+internal/engine/security.go	SA6000	calling regexp.MatchString in a loop has poor performance, consider using regexp.Compile	if matched, _ := regexp.MatchString(`^0[0-7]{3}$`, dev.Mode); !matched {
+internal/engine/store_test.go	S1009	should omit nil check; len() for nil maps is defined as zero	if got.Inputs != nil && len(got.Inputs) != 0 {
+internal/installer/system_test.go	S1016	should convert s (type storage) to StorageInfo instead of using struct literal	filtered = append(filtered, StorageInfo{
+internal/proxmox/templates.go	S1017	should replace this if statement with an unconditional strings.TrimPrefix	if strings.HasPrefix(filename, "vztmpl/") {
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusInternalError, fmt.Sprintf("failed to start shell: %v", err))
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusInternalError, fmt.Sprintf("helper terminal: %v", err))
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusInternalError, fmt.Sprintf("pipe: %v", err))
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusInternalError, fmt.Sprintf("start: %v", err))
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusNormalClosure, "log stream ended")
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusNormalClosure, "shell exited")
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn.Close(websocket.StatusNormalClosure, "shell exited")
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	defer conn.Close(websocket.StatusNormalClosure, "")
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Close is deprecated: coder now maintains this library at https://github.com/coder/websocket.	defer conn.Close(websocket.StatusNormalClosure, "")
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.	_, _, err := conn.Read(ctx)
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.	msgType, data, err := conn.Read(ctx)
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Read is deprecated: coder now maintains this library at https://github.com/coder/websocket.	msgType, data, err := conn.Read(ctx)
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket.	if writeErr := conn.Write(ctx, websocket.MessageBinary, buf[:n]); writeErr != nil {
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket.	if writeErr := conn.Write(ctx, websocket.MessageBinary, buf[:n]); writeErr != nil {
+internal/server/terminal.go	SA1019	(*nhooyr.io/websocket.Conn).Write is deprecated: coder now maintains this library at https://github.com/coder/websocket.	if writeErr := conn.Write(ctx, websocket.MessageText, []byte(line)); writeErr != nil {
+internal/server/terminal.go	SA1019	nhooyr.io/websocket is deprecated: coder now maintains this library at https://github.com/coder/websocket.	"nhooyr.io/websocket"
+internal/server/terminal.go	SA1019	nhooyr.io/websocket.Accept is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+internal/server/terminal.go	SA1019	nhooyr.io/websocket.Accept is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+internal/server/terminal.go	SA1019	nhooyr.io/websocket.AcceptOptions is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+internal/server/terminal.go	SA1019	nhooyr.io/websocket.AcceptOptions is deprecated: coder now maintains this library at https://github.com/coder/websocket.	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+internal/server/terminal.go	SA1019	nhooyr.io/websocket.Conn is deprecated: coder now maintains this library at https://github.com/coder/websocket.	func (s *Server) handleTerminalViaHelper(conn *websocket.Conn, ctx context.Context, ctid int, shell string) {
+test/e2e/devmode_test.go	U1000	func getSettings is unused	func getSettings() (*settingsJSON, error) {
+test/e2e/devmode_test.go	U1000	func waitForHash is unused	func waitForHash(t *testing.T, hash string, timeout time.Duration) {
+test/e2e/devmode_test.go	U1000	type settingsJSON is unused	type settingsJSON struct {

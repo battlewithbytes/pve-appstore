@@ -1,8 +1,8 @@
-sdk/python/appstore/extract_docs.py: E741 Ambiguous variable name: `l`
-sdk/python/appstore/logging.py: F401 [*] `sys` imported but unused
-sdk/python/appstore/runner.py: F541 [*] f-string without any placeholders
-sdk/python/tests/test_base.py: E401 [*] Multiple imports on one line
-sdk/python/tests/test_base.py: F401 [*] `unittest.mock.call` imported but unused
-sdk/python/tests/test_inputs.py: F401 [*] `pytest` imported but unused
-sdk/python/tests/test_new_methods.py: F841 Local variable `mf` is assigned to but never used
-sdk/python/tests/test_new_methods.py: F841 Local variable `mf` is assigned to but never used
+sdk/python/appstore/extract_docs.py	E741	Ambiguous variable name: `l`	if any(l.startswith(("- ", "* ")) for l in para):
+sdk/python/appstore/logging.py	F401	`sys` imported but unused	import sys
+sdk/python/appstore/runner.py	F541	f-string without any placeholders	f"Usage: python3 -m appstore.runner <inputs.json> <permissions.json> <action> <app_module>"
+sdk/python/tests/test_base.py	E401	Multiple imports on one line	import hashlib, base64
+sdk/python/tests/test_base.py	F401	`unittest.mock.call` imported but unused	from unittest.mock import patch, MagicMock, call
+sdk/python/tests/test_inputs.py	F401	`pytest` imported but unused	import pytest
+sdk/python/tests/test_new_methods.py	F841	Local variable `mf` is assigned to but never used	with patch("builtins.open", mock_open()) as mf:
+sdk/python/tests/test_new_methods.py	F841	Local variable `mf` is assigned to but never used	with patch("builtins.open", mock_open()) as mf:

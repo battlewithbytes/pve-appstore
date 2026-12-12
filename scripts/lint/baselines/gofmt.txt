@@ -1,30 +1,30 @@
-internal/catalog/manifest.go
-internal/config/config.go
-internal/devmode/devmode.go
-internal/devmode/dockerfile.go
-internal/devmode/resolve.go
-internal/devmode/resolve_test.go
-internal/devmode/scaffold.go
-internal/devmode/validate.go
-internal/engine/engine.go
-internal/engine/install.go
-internal/engine/job.go
-internal/engine/security.go
-internal/engine/security_test.go
-internal/github/types.go
-internal/helper/handlers_stream.go
-internal/helper/security.go
-internal/installer/forms.go
-internal/installer/helpers.go
-internal/installer/installer.go
-internal/installer/system.go
-internal/proxmox/client.go
-internal/proxmox/client_test.go
-internal/server/auth.go
-internal/server/catalog_service.go
-internal/server/dev_service.go
-internal/server/handlers_dev_github.go
-internal/server/handlers_settings.go
-internal/server/server.go
-internal/server/test_helpers_test.go
-internal/updater/updater.go
+internal/catalog/manifest.go	42
+internal/config/config.go	1
+internal/devmode/devmode.go	24
+internal/devmode/dockerfile.go	46
+internal/devmode/resolve.go	10
+internal/devmode/resolve_test.go	2
+internal/devmode/scaffold.go	1
+internal/devmode/validate.go	4
+internal/engine/engine.go	126
+internal/engine/install.go	1
+internal/engine/job.go	166
+internal/engine/security.go	2
+internal/engine/security_test.go	18
+internal/github/types.go	1
+internal/helper/handlers_stream.go	4
+internal/helper/security.go	14
+internal/installer/forms.go	10
+internal/installer/helpers.go	6
+internal/installer/installer.go	2
+internal/installer/system.go	2
+internal/proxmox/client.go	26
+internal/proxmox/client_test.go	6
+internal/server/auth.go	2
+internal/server/catalog_service.go	12
+internal/server/dev_service.go	6
+internal/server/handlers_dev_github.go	2
+internal/server/handlers_settings.go	36
+internal/server/server.go	42
+internal/server/test_helpers_test.go	32
+internal/updater/updater.go	4

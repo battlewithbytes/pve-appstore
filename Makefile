@@ -26,58 +26,57 @@ fmt:
 	gofmt -w .
 
 # --- Linting -------------------------------------------------------------
-# Each linter's existing findings are recorded in scripts/lint/baselines/;
-# a target fails only on findings that are not in its baseline.
-# Pinned versions: bump deliberately, then refresh the baselines.
-STATICCHECK_PKG := honnef.co/go/tools/cmd/staticcheck@v0.8.2
-DEADCODE_PKG    := golang.org/x/tools/cmd/deadcode@v0.54.0
-TOOLS           := $(CURDIR)/.tools
-RUFF            ?= ruff
-BASELINE        := python3 scripts/lint/baseline.py
-GOFMT_FILES      = $$(git ls-files '*.go')
-RUFF_CHECK       = $(RUFF) check --config sdk/python/ruff.toml --output-format concise sdk/python
+# scripts/lint/lint.py runs each linter and fails only on findings missing
+# from scripts/lint/baselines/ (see the script for how findings are matched).
+# A linter that fails to run is an error, never "no findings".
+# Pinned versions: bump deliberately, then run lint-baseline-update.
+STATICCHECK_VERSION := v0.8.2
+DEADCODE_VERSION    := v0.54.0
+RUFF_VERSION        := 0.17.7
+# Versioned install paths, so changing a pin installs the new version.
+STATICCHECK := $(CURDIR)/.tools/staticcheck-$(STATICCHECK_VERSION)/staticcheck
+DEADCODE    := $(CURDIR)/.tools/deadcode-$(DEADCODE_VERSION)/deadcode
+RUFF        ?= ruff
+LINT         = STATICCHECK=$(STATICCHECK) RUFF="$(RUFF)" RUFF_VERSION=$(RUFF_VERSION) python3 scripts/lint/lint.py
 
-$(TOOLS)/staticcheck:
-	GOBIN=$(TOOLS) go install $(STATICCHECK_PKG)
+$(STATICCHECK):
+	GOBIN=$(@D) go install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
 
-$(TOOLS)/deadcode:
-	GOBIN=$(TOOLS) go install $(DEADCODE_PKG)
+$(DEADCODE):
+	GOBIN=$(@D) go install golang.org/x/tools/cmd/deadcode@$(DEADCODE_VERSION)
 
 lint: fmt-check lint-go
 
 fmt-check:
-	@out=$$(gofmt -l $(GOFMT_FILES)) || exit 1; printf '%s\n' "$$out" | $(BASELINE) check gofmt
+	@$(LINT) check gofmt
 
-# staticcheck exits 1 when it reports findings; anything else is a real failure.
-# Packages that fail to load show up as "(compile)" findings and are never baselined.
-lint-go: $(TOOLS)/staticcheck
+lint-go: $(STATICCHECK)
 	go vet ./...
-	@out=$$($(TOOLS)/staticcheck ./...); rc=$$?; [ $$rc -le 1 ] || exit $$rc; \
-	printf '%s\n' "$$out" | $(BASELINE) check staticcheck
+	@$(LINT) check staticcheck
 
-# ruff exits 1 when it reports findings; anything else is a real failure.
 lint-python:
-	@out=$$($(RUFF_CHECK)); rc=$$?; [ $$rc -le 1 ] || exit $$rc; \
-	printf '%s\n' "$$out" | grep -E '^[^ ]+:[0-9]+:[0-9]+:' | $(BASELINE) check ruff
+	@$(LINT) check ruff
 
-# Report only: functions unreachable from any main or test, per architecture.
-deadcode-report: $(TOOLS)/deadcode
-	@set -e; : > deadcode-report.txt; for arch in amd64 arm64; do \
-		echo "== GOARCH=$$arch" >> deadcode-report.txt; \
-		GOARCH=$$arch $(TOOLS)/deadcode -test ./... >> deadcode-report.txt; \
-	done; cat deadcode-report.txt
+# Report only: functions unreachable from the programs alone (production) and
+# from programs plus tests (-test), for each architecture we ship.
+deadcode-report: $(DEADCODE)
+	@set -e; : > deadcode-report.txt; \
+	for arch in amd64 arm64; do for mode in production test; do \
+		flag=; [ $$mode = test ] && flag=-test; \
+		echo "== GOARCH=$$arch, reachable from $$mode code" >> deadcode-report.txt; \
+		GOARCH=$$arch $(DEADCODE) $$flag ./... >> deadcode-report.txt; \
+	done; done; cat deadcode-report.txt
 
 test-frontend:
 	npm test --prefix web/frontend
 
 check: lint lint-python test test-frontend
 
-# Rewrite every baseline from the current findings. Review the diff: it should
-# only ever shrink unless a linter version was bumped on purpose.
-lint-baseline-update: $(TOOLS)/staticcheck
-	gofmt -l $(GOFMT_FILES) | $(BASELINE) update gofmt
-	$(TOOLS)/staticcheck ./... | grep -v '(compile)$$' | $(BASELINE) update staticcheck
-	$(RUFF_CHECK) | grep -E '^[^ ]+:[0-9]+:[0-9]+:' | $(BASELINE) update ruff
+# Rewrite every baseline from the current findings. Nothing is written unless
+# every linter ran cleanly. Review the diff: it should only shrink unless a
+# linter version was bumped on purpose.
+lint-baseline-update: $(STATICCHECK)
+	@$(LINT) update
 
 coverage:
 	go test -coverprofile=coverage.out ./...
