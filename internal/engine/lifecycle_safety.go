@@ -218,6 +218,19 @@ func (ictx *installContext) recordCreated(ctid int) error {
 	if err := ictx.engine.store.UpdateJob(ictx.job); err != nil {
 		return fmt.Errorf("recording created container %d: %w", ctid, err)
 	}
+	// A rebuild records the replacement with its root disk at once: that is
+	// what later proves which container it is.
+	if j := ictx.journal; ictx.buildBeside && j != nil {
+		j.NewCTID = ctid
+		if g, err := ictx.engine.rootGUID(context.WithoutCancel(ictx.ctx), ctid); err != nil {
+			ictx.warn("Could not identify the root disk of CT %d: %v", ctid, err)
+		} else {
+			j.NewRootGUID = g
+		}
+		if err := ictx.engine.store.PutRebuildJournal(j); err != nil {
+			return fmt.Errorf("recording created container %d in the rebuild journal: %w", ctid, err)
+		}
+	}
 	return nil
 }
 

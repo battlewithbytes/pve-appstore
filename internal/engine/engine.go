@@ -368,6 +368,13 @@ func (e *Engine) CancelJob(jobID string) error {
 			// Use independent context: cancellation cleanup must complete even if caller disconnects
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanCancel()
+			// A rebuild's replacement is stopped only once it is proven to be
+			// the container the rebuild created.
+			if j, jerr := e.store.GetRebuildJournal(jobID); jerr != nil {
+				return
+			} else if j != nil && (j.NewCTID != job.CreatedCTID || e.proveCT(cleanCtx, j.NewCTID, j.NewRootGUID) != nil) {
+				return
+			}
 			_ = e.cm.Stop(cleanCtx, job.CreatedCTID)
 		}()
 	}

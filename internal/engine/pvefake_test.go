@@ -42,10 +42,12 @@ type pveFake struct {
 	moveFault func(mv VolumeMove) string
 	tasks     map[string]*fakeTask
 	nextTask  int
-	ha        map[int]bool   // HA-managed CTs
-	haErr     error          // IsHAManaged fails
-	updateErr map[int]error  // UpdateConfig of that CT fails
-	onCreate  func(ctid int) // called with f.mu held after a create
+	ha        map[int]bool      // HA-managed CTs
+	haErr     error             // IsHAManaged fails
+	updateErr map[int]error     // UpdateConfig of that CT fails
+	onCreate  func(ctid int)    // called with f.mu held after a create
+	storType  map[string]string // GetStorageInfo type; default zfspool
+	startErr  map[int]error     // Start of that CT fails
 	snapshots map[int][]string
 	// snapshotVolumes lists volumes a CT's snapshots reference.
 	snapshotVolumes map[int][]string
@@ -182,6 +184,9 @@ func (f *pveFake) Start(ctx context.Context, ctid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("start %d", ctid)
+	if err := f.startErr[ctid]; err != nil {
+		return err
+	}
 	c := f.cts[ctid]
 	if c == nil {
 		return gone(ctid)
@@ -386,6 +391,9 @@ func (f *pveFake) GetStorageInfo(ctx context.Context, storageID string) (*Storag
 			}
 		}
 		<-f.blockStorage
+	}
+	if t := f.storType[storageID]; t != "" {
+		return &StorageInfo{ID: storageID, Type: t}, nil
 	}
 	return &StorageInfo{ID: storageID, Type: "zfspool"}, nil
 }

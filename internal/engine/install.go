@@ -477,7 +477,7 @@ func stepCreateContainer(ctx *installContext) error {
 		Pool:         ctx.job.Pool,
 		Features:     ctx.manifest.LXC.Defaults.Features,
 		OnBoot:       ctx.job.OnBoot && !ctx.buildBeside,
-		Tags:         ctx.createTags(),
+		Tags:         buildTags("appstore;managed", ctx.job.ExtraTags),
 	}
 
 	// Mount points are pre-built on the job (by StartInstall or Reinstall).
@@ -1065,14 +1065,4 @@ func buildTags(base, extra string) string {
 		return base
 	}
 	return base + ";" + extra
-}
-
-// createTags are the tags a new container gets; a build-beside replacement
-// also carries its rebuild's tag until the rebuild is committed.
-func (ictx *installContext) createTags() string {
-	t := buildTags("appstore;managed", ictx.job.ExtraTags)
-	if ictx.buildBeside && ictx.journal != nil && ictx.journal.Marker != "" {
-		t = addTag(t, ictx.journal.Marker)
-	}
-	return t
 }
