@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/battlewithbytes/pve-appstore/internal/catalog"
 )
 
 // GitLab in the test catalog has three data volumes.
@@ -192,7 +194,7 @@ func TestBuildBesideRefusesALayoutChange(t *testing.T) {
 		t.Fatalf("Update: %v", err)
 	}
 	job := waitJob(t, e, snap.ID)
-	if job.State != StateFailed || !strings.Contains(job.Error, "adds or removes data volumes") {
+	if job.State != StateFailed || !strings.Contains(job.Error, "adds data volume logs") {
 		t.Fatalf("job %s: %s", job.State, job.Error)
 	}
 	if len(f.called("create ")) != 0 {
@@ -398,8 +400,9 @@ func TestBuildBesideRetireWaitsForAStoppedOldContainer(t *testing.T) {
 	}
 	// Simulate a commit whose retire could not run: put the old CT back and
 	// reopen the journal as retire_pending.
-	f.addCT(108, true, map[string]string{"onboot": "0"})
 	j := journalOf(t, dir, job.ID)
+	f.addCT(108, true, map[string]string{"onboot": "0", "tags": "appstore;" + j.Marker})
+	j.OldRootGUID = guidOf(f, volumeAt(f, 108, "rootfs"))
 	j.Phase = bbPhaseRetirePending
 	if err := e.store.PutRebuildJournal(j); err != nil {
 		t.Fatal(err)
@@ -429,7 +432,10 @@ func TestRetireRefusesAnOldContainerThatStillHoldsData(t *testing.T) {
 	f.mu.Lock()
 	f.cts[108].running = false
 	f.mu.Unlock()
-	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseRetirePending, OldCTID: 108,
+	f.mu.Lock()
+	f.cts[108].config["tags"] = "appstore-rb-j"
+	f.mu.Unlock()
+	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseRetirePending, OldCTID: 108, Marker: "appstore-rb-j",
 		Volumes: []journalVolume{{Name: "data", GUID: guidOf(f, "fast-pool:subvol-108-disk-2"), Storage: "fast-pool"}}}
 	if err := e.retireOld(context.Background(), j, func(string, string, ...interface{}) {}); err == nil {
 		t.Fatal("must refuse to destroy a container that holds a preserved volume")
@@ -446,10 +452,11 @@ func TestRestartDuringMovesRollsBack(t *testing.T) {
 	dir := t.TempDir()
 	f := newPVEFake()
 	f.addCT(108, false, map[string]string{
-		"mp1": "fast-pool:subvol-108-disk-2,mp=/var/opt/gitlab",
-		"mp2": "fast-pool:subvol-108-disk-3,mp=/var/log/gitlab",
+		"tags": "appstore;appstore-rb-job-x",
+		"mp1":  "fast-pool:subvol-108-disk-2,mp=/var/opt/gitlab",
+		"mp2":  "fast-pool:subvol-108-disk-3,mp=/var/log/gitlab",
 	})
-	f.addCT(200, false, map[string]string{"mp0": "fast-pool:subvol-200-disk-0,mp=/etc/gitlab"})
+	f.addCT(200, false, map[string]string{"tags": "appstore;appstore-rb-job-x", "mp0": "fast-pool:subvol-200-disk-0,mp=/etc/gitlab"})
 	dataGUID := guidOf(f, "fast-pool:subvol-200-disk-0")
 
 	st, err := NewStore(dir + "/jobs.db")
@@ -468,6 +475,7 @@ func TestRestartDuringMovesRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := &rebuildJournal{JobID: "job-x", InstallID: inst.ID, Phase: bbPhaseMoving, OldCTID: 108, NewCTID: 200,
+		Marker: "appstore-rb-job-x", OldMarked: true, OldTags: "appstore",
 		FenceRecorded: true, OldOnBoot: true, OldWasRunning: true, OldOnBootCleared: true,
 		Volumes: []journalVolume{
 			{Name: "config", OldKey: "mp0", NewKey: "mp0", Storage: "fast-pool", GUID: dataGUID,
@@ -490,8 +498,8 @@ func TestRestartDuringMovesRollsBack(t *testing.T) {
 	if guidOf(f, back) != dataGUID {
 		t.Fatalf("config volume not moved back: CT 108 mp0 = %q", back)
 	}
-	if !running(f, 108) || f.cts[108].config["onboot"] != "1" {
-		t.Fatal("old container should run again with start-at-boot")
+	if !running(f, 108) || f.cts[108].config["onboot"] != "1" || f.cts[108].config["tags"] != "appstore" {
+		t.Fatal("old container should run again with start-at-boot and its own tags")
 	}
 	got, _ := reopen(t, dir).GetInstall("inst-gitlab")
 	if got.MountPoints[0].VolumeID != back {
@@ -565,9 +573,9 @@ func TestRestartAfterTheWriteBoundaryStopsForAHuman(t *testing.T) {
 // replacement holds none of them before destroying it.
 func TestRollbackDoesNotTrustTheJournalBeforeDestroying(t *testing.T) {
 	e, f, _, _ := gitlabFixture(t)
-	f.addCT(200, false, map[string]string{"mp0": "fast-pool:subvol-200-disk-0,mp=/etc/gitlab"})
+	f.addCT(200, false, map[string]string{"tags": "appstore-rb-j", "mp0": "fast-pool:subvol-200-disk-0,mp=/etc/gitlab"})
 	guid := guidOf(f, "fast-pool:subvol-200-disk-0")
-	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseMoving, OldCTID: 108, NewCTID: 200,
+	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseMoving, OldCTID: 108, NewCTID: 200, Marker: "appstore-rb-j",
 		Volumes: []journalVolume{{Name: "config", OldKey: "mp0", NewKey: "mp0", Storage: "fast-pool", GUID: guid,
 			VolumeID: "fast-pool:subvol-108-disk-1", Location: volAtOld}}} // stale: it is in CT 200
 	if err := e.rollBack(context.Background(), j, func(string, string, ...interface{}) {}); err == nil {
@@ -575,5 +583,350 @@ func TestRollbackDoesNotTrustTheJournalBeforeDestroying(t *testing.T) {
 	}
 	if !f.exists(200) || !f.volumeExists("fast-pool:subvol-200-disk-0") {
 		t.Fatal("data destroyed")
+	}
+}
+
+func nopLog(string, string, ...interface{}) {}
+
+// Every operation that could start or destroy the old software is refused
+// while a rebuild needs a human.
+func TestUnfinishedRebuildBlocksEveryEntryPoint(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, false, nil)
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	inst := helloInstall(150)
+	inst.Status = "error"
+	seedInstall(t, e, inst)
+	if err := e.store.PutRebuildJournal(&rebuildJournal{JobID: "blocked", InstallID: inst.ID, Phase: bbPhaseNeedsAttention,
+		OldCTID: 150, MayHaveWritten: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RestartContainer(context.Background(), inst.ID); err == nil {
+		t.Error("restart should be refused")
+	}
+	if err := e.StartContainer(inst.ID); err == nil {
+		t.Error("start should be refused")
+	}
+	if _, err := e.Reinstall(inst.ID, ReinstallRequest{AcknowledgeDataLoss: true}); err == nil {
+		t.Error("reinstall should be refused")
+	}
+	snap, err := e.StartInstall(InstallRequest{AppID: "hello-world", ReplaceExisting: true, AcknowledgeDataLoss: true})
+	if snap != nil {
+		waitJob(t, e, snap.ID)
+	}
+	if err == nil || !strings.Contains(err.Error(), "unfinished") {
+		t.Errorf("replace should be refused, got %v", err)
+	}
+	if !f.exists(150) || running(f, 150) || len(f.called("start ")) != 0 {
+		t.Fatalf("the old container was touched: %v", f.called(""))
+	}
+}
+
+// The old container is identified by the rebuild's tag and root disk, not
+// by its ID and MAC, which a new container can reuse.
+func TestRetireRefusesAReusedCTIDWithTheSameMAC(t *testing.T) {
+	e, f, _, _ := gitlabFixture(t)
+	mac := "net0"
+	f.mu.Lock()
+	f.cts[108].running = false
+	f.cts[108].config["tags"] = "appstore;appstore-rb-j"
+	f.cts[108].config[mac] = "name=eth0,hwaddr=AA:BB:CC:DD:EE:FF"
+	f.mu.Unlock()
+	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseRetirePending, OldCTID: 108, Marker: "appstore-rb-j",
+		OldHWAddr: "AA:BB:CC:DD:EE:FF", OldRootGUID: guidOf(f, volumeAt(f, 108, "rootfs"))}
+	// The old container goes; another, with the same MAC and even the tag,
+	// is created under its ID.
+	if err := f.Destroy(context.Background(), 108); err != nil {
+		t.Fatal(err)
+	}
+	f.addCT(108, false, map[string]string{"tags": "appstore-rb-j", mac: "name=eth0,hwaddr=AA:BB:CC:DD:EE:FF",
+		"mp0": "fast-pool:subvol-108-disk-7,mp=/unrelated"})
+	if err := e.retireOld(context.Background(), j, nopLog); err == nil {
+		t.Fatal("a different container under the old ID must not be destroyed")
+	}
+	if !f.exists(108) || !f.volumeExists("fast-pool:subvol-108-disk-7") {
+		t.Fatal("unrelated container destroyed")
+	}
+}
+
+// A destroy whose reply was lost may have worked; the ID can belong to
+// another container by the retry, so the proof is repeated first.
+type lostDestroyReply struct {
+	*pveFake
+	done bool
+}
+
+func (c *lostDestroyReply) Destroy(ctx context.Context, ctid int, keep ...bool) error {
+	if ctid == 108 && !c.done {
+		c.done = true
+		if err := c.pveFake.Destroy(ctx, ctid, keep...); err != nil {
+			return err
+		}
+		c.pveFake.addCT(108, false, map[string]string{"mp0": "fast-pool:subvol-108-disk-7,mp=/unrelated"})
+		return errorString("connection reset")
+	}
+	return c.pveFake.Destroy(ctx, ctid, keep...)
+}
+
+func TestRetireProvesTheContainerAgainBeforeRetrying(t *testing.T) {
+	e, f, _, _ := gitlabFixture(t)
+	f.mu.Lock()
+	f.cts[108].running = false
+	f.cts[108].config["tags"] = "appstore-rb-j"
+	for _, k := range []string{"mp0", "mp1", "mp2"} {
+		delete(f.cts[108].config, k)
+	}
+	f.mu.Unlock()
+	e.cm = &lostDestroyReply{pveFake: f}
+	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseRetirePending, OldCTID: 108, Marker: "appstore-rb-j"}
+	if err := e.retireOld(context.Background(), j, nopLog); err == nil {
+		t.Fatal("the retry must not destroy the new container under the old ID")
+	}
+	if !f.exists(108) || !f.volumeExists("fast-pool:subvol-108-disk-7") {
+		t.Fatal("unrelated container destroyed by the retry")
+	}
+}
+
+// A rollback that cannot record the volumes' new names keeps its journal
+// open instead of finishing with an install that names missing volumes.
+func TestRollbackThatCannotRecordTheNewNamesStaysOpen(t *testing.T) {
+	e, f, _, _ := gitlabFixture(t)
+	f.mu.Lock()
+	f.cts[108].running = false
+	f.mu.Unlock()
+	f.addCT(200, false, map[string]string{"tags": "appstore-rb-j"})
+	v := "fast-pool:subvol-108-disk-1"
+	guid := guidOf(f, v)
+	upid, err := f.StartMoveVolume(context.Background(), VolumeMove{FromCTID: 108, FromKey: "mp0", ToCTID: 200, ToKey: "mp0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WaitTask(context.Background(), upid); err != nil {
+		t.Fatal(err)
+	}
+	j := &rebuildJournal{JobID: "j", InstallID: "inst-gitlab", Phase: bbPhaseMoving, OldCTID: 108, NewCTID: 200, Marker: "appstore-rb-j",
+		Volumes: []journalVolume{{Name: "config", OldKey: "mp0", NewKey: "mp0", Storage: "fast-pool", GUID: guid,
+			OrigVolumeID: v, VolumeID: volumeAt(f, 200, "mp0"), Location: volAtNew}}}
+	if err := e.store.PutRebuildJournal(j); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.db.Exec(`CREATE TRIGGER block_install BEFORE UPDATE ON installs BEGIN SELECT RAISE(FAIL, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.rollBack(context.Background(), j, nopLog); err == nil {
+		t.Fatal("rollback reported success without recording the new names")
+	}
+	disk, _ := e.store.GetRebuildJournal("j")
+	if disk.Phase == bbPhaseDone || disk.Phase == bbPhaseRestoring {
+		t.Fatalf("journal %s; the rollback is not recorded", disk.Phase)
+	}
+	if running(f, 108) {
+		t.Fatal("the old container must not be started before the rollback is recorded")
+	}
+	back := volumeAt(f, 108, "mp0")
+	if guidOf(f, back) != guid || disk.Volumes[0].VolumeID != back {
+		t.Fatalf("the journal must name the volume's actual name %s, has %+v", back, disk.Volumes[0])
+	}
+}
+
+// A committed replacement whose start-at-boot could not be set keeps that
+// as debt, and the debt is settled later.
+func TestCommittedStartAtBootIsRetried(t *testing.T) {
+	e, f, dir, _ := gitlabFixture(t)
+	f.updateErr = map[int]error{}
+	var newCT int
+	f.onCreate = func(ctid int) { newCT = ctid; f.updateErr[ctid] = errorString("lock timeout") }
+	snap, _ := e.Update("inst-gitlab", ReinstallRequest{AcknowledgeDataLoss: true})
+	job := waitJob(t, e, snap.ID)
+	if job.State != StateCompleted {
+		t.Fatalf("job %s: %s", job.State, job.Error)
+	}
+	j := journalOf(t, dir, job.ID)
+	if j.Phase != bbPhaseRetirePending || !j.ActivatePending {
+		t.Fatalf("journal %s activate=%v, want the activation kept as debt", j.Phase, j.ActivatePending)
+	}
+	if !f.exists(108) {
+		t.Fatal("the old container is removed only after the new one is activated")
+	}
+	f.mu.Lock()
+	delete(f.updateErr, newCT)
+	f.mu.Unlock()
+	e.Close()
+	newSafetyEngine(t, dir, f)
+	if v := f.cts[newCT].config["onboot"]; v != "1" {
+		t.Errorf("start-at-boot not applied at recovery: %q", v)
+	}
+	if tags := f.cts[newCT].config["tags"]; hasTag(tags, j.Marker) {
+		t.Errorf("the rebuild tag should be removed from the new container: %q", tags)
+	}
+	if f.exists(108) {
+		t.Error("the old container should be removed once the new one is activated")
+	}
+	if j := journalOf(t, dir, job.ID); j.Phase != bbPhaseDone {
+		t.Errorf("journal %s", j.Phase)
+	}
+}
+
+// Create is sent only once the allocated ID is recorded where restart
+// recovery looks for it.
+func TestCreateWaitsForTheCandidateIDToBeRecorded(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	e := newSafetyEngine(t, t.TempDir(), f)
+	seedInstall(t, e, helloInstall(150))
+	if _, err := e.store.db.Exec(`CREATE TRIGGER no_candidate BEFORE UPDATE ON jobs WHEN NEW.ctid > 0 AND NEW.created_ctid = 0 BEGIN SELECT RAISE(FAIL, 'disk full'); END`); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := e.Update("inst-hello", ReinstallRequest{AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job := waitJob(t, e, snap.ID); job.State != StateFailed {
+		t.Fatalf("job %s", job.State)
+	}
+	if c := f.called("create "); len(c) != 0 {
+		t.Fatalf("Create was sent without a recorded candidate: %v", c)
+	}
+	if !running(f, 150) {
+		t.Fatal("the old container should be untouched")
+	}
+}
+
+// After a restart, an allocated replacement that never made it into the
+// journal is removed only if it carries the rebuild's tag.
+func TestRestartRemovesOnlyATaggedCandidate(t *testing.T) {
+	for _, tagged := range []bool{true, false} {
+		dir := t.TempDir()
+		f := newPVEFake()
+		f.addCT(150, true, map[string]string{"onboot": "1"})
+		tags := "unrelated"
+		if tagged {
+			tags = "appstore;appstore-rb-job-c"
+		}
+		f.addCT(200, false, map[string]string{"tags": tags})
+		st, _ := NewStore(dir + "/jobs.db")
+		inst := helloInstall(150)
+		inst.Node, inst.Pool, inst.Storage, inst.Bridge, inst.Status = "zeus", "appstore", "fast-pool", "vmbr0", "running"
+		inst.CreatedAt = time.Now()
+		st.CreateInstall(inst)
+		st.CreateJob(&Job{ID: "job-c", Type: JobTypeUpdate, State: StateCreateContainer, InstallID: inst.ID, AppID: "hello-world",
+			CTID: 200, CreatedAt: time.Now(), UpdatedAt: time.Now()})
+		st.PutRebuildJournal(&rebuildJournal{JobID: "job-c", InstallID: inst.ID, Phase: bbPhasePrepared, OldCTID: 150,
+			Marker: "appstore-rb-job-c", CandidateCTID: 200})
+		st.Close()
+
+		newSafetyEngine(t, dir, f)
+		if f.exists(200) == tagged {
+			t.Errorf("tagged=%v: CT 200 exists=%v", tagged, f.exists(200))
+		}
+		if !running(f, 150) {
+			t.Errorf("tagged=%v: the old container was not fenced and must keep running", tagged)
+		}
+	}
+}
+
+// A cancel accepted while the replacement is being finished stops the
+// commit; the old container is not removed.
+type cancelDuringOutputs struct {
+	*pveFake
+	e     *Engine
+	fired bool
+}
+
+func (c *cancelDuringOutputs) GetIP(ctid int) (string, error) {
+	if !c.fired {
+		jobs, _ := c.e.store.ListJobs()
+		for _, j := range jobs {
+			if j.State == StateCollectOutputs {
+				c.fired = true
+				if err := c.e.CancelJob(j.ID); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return c.pveFake.GetIP(ctid)
+}
+
+func TestCancelAcceptedBeforeTheCommitIsHonoured(t *testing.T) {
+	e, f, _, _ := gitlabFixture(t)
+	cm := &cancelDuringOutputs{pveFake: f, e: e}
+	e.cm = cm
+	snap, _ := e.Update("inst-gitlab", ReinstallRequest{AcknowledgeDataLoss: true})
+	job := waitJob(t, e, snap.ID)
+	if !cm.fired {
+		t.Fatal("never reached output collection")
+	}
+	if job.State != StateCancelled {
+		t.Fatalf("job %s, want cancelled", job.State)
+	}
+	if !f.exists(108) {
+		t.Fatal("old container removed after an accepted cancel")
+	}
+}
+
+// Read-only bind mounts are not re-owned: chown would change the host
+// folder even though the container cannot write to it.
+func TestReadOnlyBindMountsAreNotReowned(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, map[string]string{"unprivileged": "1"})
+	e := newSafetyEngine(t, t.TempDir(), f)
+	inst := helloInstall(150)
+	inst.Unprivileged = true
+	inst.MountPoints = []MountPoint{{Index: 0, Name: "ro", Type: "bind", HostPath: "/srv/ro", MountPath: "/data", ReadOnly: true}}
+	seedInstall(t, e, inst)
+	var got []MountPointOption
+	saved := chownBindMounts
+	t.Cleanup(func() { chownBindMounts = saved })
+	chownBindMounts = func(mps []MountPointOption, info, warn func(string, ...interface{})) error {
+		got = append(got, mps...)
+		return nil
+	}
+	ictx := &installContext{ctx: context.Background(), engine: e, job: &Job{Unprivileged: true, MountPoints: inst.MountPoints}}
+	if err := e.reownBindMounts(ictx); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("read-only bind mounts were re-owned: %+v", got)
+	}
+}
+
+// Preflight compares the live mounts and the new version's volume layout
+// with the record.
+func TestPreflightRefusesChangedMountsAndLayouts(t *testing.T) {
+	for _, tc := range []string{"live path", "live read-only", "all volumes removed", "size", "order", "becomes bind"} {
+		t.Run(tc, func(t *testing.T) {
+			e, f, _, _ := gitlabFixture(t)
+			inst, _ := e.store.GetInstall("inst-gitlab")
+			base, _ := e.catalog.Get("gitlab")
+			app := *base
+			app.Volumes = append([]catalog.VolumeSpec(nil), base.Volumes...)
+			switch tc {
+			case "live path":
+				f.cts[108].config["mp0"] = "fast-pool:subvol-108-disk-1,mp=/wrong,size=1G"
+			case "live read-only":
+				f.cts[108].config["mp0"] = "fast-pool:subvol-108-disk-1,mp=/etc/gitlab,size=1G,ro=1"
+			case "all volumes removed":
+				app.Volumes = nil
+			case "size":
+				app.Volumes[0].SizeGB = 999
+			case "order":
+				app.Volumes[0], app.Volumes[1] = app.Volumes[1], app.Volumes[0]
+			case "becomes bind":
+				app.Volumes[2].Type = "bind"
+			}
+			job := e.newUpdateJob(inst, &app, ReinstallRequest{})
+			if _, err := e.buildBesidePreflight(context.Background(), inst, job, &app, nopLog); err == nil {
+				t.Errorf("preflight accepted: %s", tc)
+			}
+		})
+	}
+	// Unchanged passes.
+	e, _, _, _ := gitlabFixture(t)
+	inst, _ := e.store.GetInstall("inst-gitlab")
+	app, _ := e.catalog.Get("gitlab")
+	if _, err := e.buildBesidePreflight(context.Background(), inst, e.newUpdateJob(inst, app, ReinstallRequest{}), app, nopLog); err != nil {
+		t.Fatalf("unchanged layout refused: %v", err)
 	}
 }

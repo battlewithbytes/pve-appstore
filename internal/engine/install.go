@@ -426,7 +426,25 @@ func stepAllocateCTID(ctx *installContext) error {
 	}
 	ctx.job.CTID = ctid
 	ctx.job.UpdatedAt = time.Now()
-	ctx.engine.store.UpdateJob(ctx.job)
+	// Record the candidate before Create is sent, so restart recovery knows
+	// which ID a create may have used.
+	unrecorded := func(err error) error {
+		// Nothing was created with it: the job does not hold the ID.
+		ctx.job.CTID = 0
+		ctx.engine.ctidMu.Unlock()
+		ctx.ctidLocked = false
+		return fmt.Errorf("recording allocated CTID %d: %w", ctid, err)
+	}
+	if err := ctx.engine.store.UpdateJob(ctx.job); err != nil {
+		return unrecorded(err)
+	}
+	if j := ctx.journal; ctx.buildBeside && j != nil {
+		j.CandidateCTID = ctid
+		if err := ctx.engine.store.PutRebuildJournal(j); err != nil {
+			j.CandidateCTID = 0
+			return unrecorded(err)
+		}
+	}
 	ctx.info("Allocated CTID: %d", ctid)
 	return nil
 }
@@ -459,7 +477,7 @@ func stepCreateContainer(ctx *installContext) error {
 		Pool:         ctx.job.Pool,
 		Features:     ctx.manifest.LXC.Defaults.Features,
 		OnBoot:       ctx.job.OnBoot && !ctx.buildBeside,
-		Tags:         buildTags("appstore;managed", ctx.job.ExtraTags),
+		Tags:         ctx.createTags(),
 	}
 
 	// Mount points are pre-built on the job (by StartInstall or Reinstall).
@@ -1047,4 +1065,14 @@ func buildTags(base, extra string) string {
 		return base
 	}
 	return base + ";" + extra
+}
+
+// createTags are the tags a new container gets; a build-beside replacement
+// also carries its rebuild's tag until the rebuild is committed.
+func (ictx *installContext) createTags() string {
+	t := buildTags("appstore;managed", ictx.job.ExtraTags)
+	if ictx.buildBeside && ictx.journal != nil && ictx.journal.Marker != "" {
+		t = addTag(t, ictx.journal.Marker)
+	}
+	return t
 }

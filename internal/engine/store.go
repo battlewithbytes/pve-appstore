@@ -955,6 +955,29 @@ func (s *Store) OpenRebuildJournals() ([]*rebuildJournal, error) {
 // CommitBuildBeside records a successful build-beside rebuild in one
 // transaction: the completed job, the install now pointing at the
 // replacement, and the journal moving to retire_pending.
+// FinishRollback records a rolled-back rebuild's journal and, if given, the
+// install with its volumes' new names, in one transaction.
+func (s *Store) FinishRollback(j *rebuildJournal, inst *Install) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	if inst != nil {
+		if err := updateInstall(tx, inst); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("saving install: %w", err)
+		}
+	}
+	if err := putRebuildJournal(tx, j); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving rebuild journal: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) CommitBuildBeside(job *Job, inst *Install, j *rebuildJournal) error {
 	tx, err := s.db.Begin()
 	if err != nil {

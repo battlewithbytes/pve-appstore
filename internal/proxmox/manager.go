@@ -397,19 +397,19 @@ func (m *Manager) StartMoveVolume(ctx context.Context, mv engine.VolumeMove) (st
 	return upid, err
 }
 
-// refusedBeforeTask reports whether err is PVE's own answer to a request
-// that starts a task, given before the task was forked: a parameter error
-// (400), a permission error (403) or a failed check (500, which is how
-// PVE's checks die). Anything else, such as a transport error or a proxy
-// error (e.g. 502, 595, 596), could hide a started task, so it does not
-// count.
+// refusedBeforeTask reports whether err is PVE's answer to a request that
+// starts a task, given before any handler code ran: a parameter error (400,
+// schema validation) or a permission error (403). A 500 does not count:
+// PVE's own checks die with 500, but so can fork_worker after the worker
+// was released (RESTEnvironment active_workers), so the task may be running.
+// Transport and proxy errors (e.g. 502, 595, 596) do not count either.
 func refusedBeforeTask(err error) bool {
 	var pErr *ProxmoxError
 	if !errors.As(err, &pErr) {
 		return false
 	}
 	switch pErr.StatusCode {
-	case 400, 403, 500:
+	case 400, 403:
 		return true
 	}
 	return false

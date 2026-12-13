@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,11 +91,12 @@ type blockedConfigRead struct {
 	*pveFake
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (f *blockedConfigRead) GetConfigCurrent(ctx context.Context, ct int) (map[string]interface{}, error) {
 	if ct == 150 {
-		close(f.entered)
+		f.once.Do(func() { close(f.entered) })
 		<-f.release
 	}
 	return f.pveFake.GetConfigCurrent(ctx, ct)

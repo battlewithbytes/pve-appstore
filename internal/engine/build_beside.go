@@ -47,6 +47,7 @@ const (
 	bbPhaseStarting       = "starting"         // replacement started; it shares no writable data with the old one
 	bbPhaseWritten        = "may_have_written" // replacement started or bind mounts re-owned, with shared writable data
 	bbPhaseCompensating   = "compensating"     // rolling back
+	bbPhaseRestoring      = "restoring"        // rolled back and recorded; old container's onboot and running state being restored
 	bbPhaseRetirePending  = "retire_pending"   // committed; old container awaits removal
 	bbPhaseNeedsAttention = "needs_attention"  // stopped for a human
 	bbPhaseDone           = "done"
@@ -81,6 +82,23 @@ type rebuildJournal struct {
 	MayHaveWritten bool            `json:"may_have_written,omitempty"`
 	Volumes        []journalVolume `json:"volumes,omitempty"`
 	Note           string          `json:"note,omitempty"`
+
+	// Marker is a tag put on both containers: on the replacement when it is
+	// created, on the old one when it is fenced. Nothing is destroyed or
+	// changed after the commit without it, so a reused CT ID is never taken
+	// for one of ours. A root disk with a ZFS guid is checked as well.
+	Marker        string `json:"marker,omitempty"`
+	CandidateCTID int    `json:"candidate_ctid,omitempty"` // allocated; a create may have been sent
+	OldTags       string `json:"old_tags,omitempty"`
+	OldMarked     bool   `json:"old_marked,omitempty"`
+	OldRootGUID   string `json:"old_root_guid,omitempty"`
+	NewRootGUID   string `json:"new_root_guid,omitempty"`
+
+	// Committed but not yet applied to the replacement: its final tags and
+	// start-at-boot.
+	ActivatePending bool   `json:"activate_pending,omitempty"`
+	FinalTags       string `json:"final_tags,omitempty"`
+	NewOnBoot       bool   `json:"new_onboot,omitempty"`
 }
 
 // journalVolume tracks one preserved managed volume.
@@ -202,6 +220,7 @@ func (e *Engine) runBuildBeside(bg context.Context, job *Job, inst *Install, app
 		return
 	}
 	j.JobID = job.ID
+	j.Marker = "appstore-rb-" + job.ID
 	if err := e.store.PutRebuildJournal(j); err != nil {
 		ictx.log("error", "Could not save the rebuild journal: %v", err)
 		ictx.finish(StateFailed, fmt.Sprintf("saving rebuild journal: %v", err))
@@ -220,6 +239,11 @@ func (e *Engine) runBuildBeside(bg context.Context, job *Job, inst *Install, app
 	}
 	j.NewCTID = job.CreatedCTID
 	j.Phase = bbPhaseCreated
+	if g, err := e.rootGUID(bg, j.NewCTID); err != nil {
+		lg("warn", "Could not identify the root disk of CT %d (%v); its tag identifies it", j.NewCTID, err)
+	} else {
+		j.NewRootGUID = g
+	}
 	if err := e.store.PutRebuildJournal(j); err != nil {
 		e.failBeforeWrite(ictx, fmt.Sprintf("saving rebuild journal: %v", err), StateFailed)
 		return
@@ -311,15 +335,22 @@ func (e *Engine) runBuildBeside(bg context.Context, job *Job, inst *Install, app
 		return
 	}
 
-	// 6. Commit, then retire the old container.
+	// 6. The commit boundary. A cancel accepted before it is honoured; after
+	// it the job is no longer cancellable (CancelJob cancels under e.mu).
+	e.mu.Lock()
+	delete(e.cancels, job.ID)
+	cancelled := bg.Err() != nil
+	e.mu.Unlock()
+	if cancelled || ictx.heldState == StateCancelled {
+		ictx.heldState = StateCancelled
+		fail("cancelled by user")
+		return
+	}
+
+	// 7. Commit, then activate the replacement and retire the old container.
 	e.commitBuildBeside(ictx, inst, app)
 	if job.State != StateCompleted {
 		return
-	}
-	if job.OnBoot {
-		if err := e.cm.UpdateConfig(ctx, job.CTID, url.Values{"onboot": {"1"}}); err != nil {
-			lg("warn", "Could not turn on start-at-boot for CT %d: %v", job.CTID, err)
-		}
 	}
 	if err := e.retireOld(ctx, j, lg); err != nil {
 		lg("warn", "The update is done, but the old container CT %d was not removed: %v. It will be retried.", j.OldCTID, err)
@@ -455,6 +486,15 @@ func (e *Engine) buildBesidePreflight(ctx context.Context, inst *Install, job *J
 		if pend != cur {
 			return nil, refuse("CT %d has a pending change to %s; apply or revert it first", old, k)
 		}
+		// move_volume carries the live mount options across, so they must be
+		// what the install records.
+		opts := mountOptions(cur)
+		if opts["mp"] != mp.MountPath {
+			return nil, refuse("CT %d mounts volume %s at %q, but the install records %q", old, mp.Name, opts["mp"], mp.MountPath)
+		}
+		if ro := isTrue(opts["ro"]); ro != mp.ReadOnly {
+			return nil, refuse("CT %d mounts volume %s %s, but the install records it %s", old, mp.Name, access(ro), access(mp.ReadOnly))
+		}
 	}
 	for k, v := range withPending {
 		if !volumeKeyRe.MatchString(k) || current[k] != nil {
@@ -475,29 +515,23 @@ func (e *Engine) buildBesidePreflight(ctx context.Context, inst *Install, job *J
 	if len(jobVols) != len(recorded) {
 		return nil, refuse("the rebuild would change the number of data volumes")
 	}
-	specs := map[string]catalog.VolumeSpec{}
-	for _, vs := range app.Volumes {
-		if vs.Type == "volume" || vs.Type == "" {
-			specs[vs.Name] = vs
-		}
-	}
 	for _, mp := range recorded {
 		jm, ok := jobVols[mp.Name]
 		if !ok || jm.Index != mp.Index || jm.MountPath != mp.MountPath || jm.ReadOnly != mp.ReadOnly ||
 			jm.Storage != mp.Storage || jm.VolumeID != mp.VolumeID {
 			return nil, refuse("the rebuild would change data volume %s", mp.Name)
 		}
-		if spec, ok := specs[mp.Name]; len(specs) > 0 && (!ok || spec.MountPath != mp.MountPath || spec.ReadOnly != mp.ReadOnly) {
-			return nil, refuse("version %s changes data volume %s (its mount path or access), which a rebuild cannot carry across", app.Version, mp.Name)
-		}
 	}
-	if len(specs) > 0 && len(specs) != len(recorded) {
-		return nil, refuse("version %s adds or removes data volumes, which a rebuild cannot do yet", app.Version)
+	if err := sameVolumeLayout(inst.MountPoints, app); err != nil {
+		return nil, refuse("version %s %v; a rebuild carries the data volumes across unchanged, so it cannot do that yet", app.Version, err)
 	}
 
 	j := &rebuildJournal{InstallID: inst.ID, Phase: bbPhasePrepared, OldCTID: old}
 	if net0, ok := current["net0"].(string); ok {
 		j.OldHWAddr = extractHWAddr(net0)
+	}
+	if j.OldRootGUID, err = e.rootGUID(ctx, old); err != nil {
+		return nil, fmt.Errorf("identifying the root disk of CT %d: %w", old, err)
 	}
 	keys := make([]string, 0, len(recorded))
 	for k := range recorded {
@@ -596,18 +630,23 @@ func (e *Engine) fenceOld(ctx context.Context, j *rebuildJournal, lg bbLog) erro
 	j.FenceRecorded = true
 	j.OldOnBoot = isTrue(cfg["onboot"])
 	j.OldWasRunning = status == "running"
+	j.OldTags, _ = cfg["tags"].(string)
 	j.Phase = bbPhaseFencing
 	if err := e.store.PutRebuildJournal(j); err != nil {
 		return fmt.Errorf("saving rebuild journal: %w", err)
 	}
+	// Tag it as this rebuild's old container and turn off start-at-boot.
+	params := url.Values{"tags": {addTag(j.OldTags, j.Marker)}}
 	if j.OldOnBoot {
-		if err := e.cm.UpdateConfig(ctx, j.OldCTID, url.Values{"onboot": {"0"}}); err != nil {
-			return fmt.Errorf("turning off start-at-boot for CT %d: %w", j.OldCTID, err)
-		}
-		j.OldOnBootCleared = true
-		if err := e.store.PutRebuildJournal(j); err != nil {
-			return fmt.Errorf("saving rebuild journal: %w", err)
-		}
+		params.Set("onboot", "0")
+	}
+	if err := e.cm.UpdateConfig(ctx, j.OldCTID, params); err != nil {
+		return fmt.Errorf("marking CT %d and turning off its start-at-boot: %w", j.OldCTID, err)
+	}
+	j.OldMarked = true
+	j.OldOnBootCleared = j.OldOnBoot
+	if err := e.store.PutRebuildJournal(j); err != nil {
+		return fmt.Errorf("saving rebuild journal: %w", err)
 	}
 	if j.OldWasRunning {
 		lg("info", "Stopping the old container CT %d...", j.OldCTID)
@@ -910,6 +949,12 @@ func (e *Engine) rollBack(ctx context.Context, j *rebuildJournal, lg bbLog) erro
 	if j.MayHaveWritten {
 		return errors.New("the new container may have written to the data")
 	}
+	if j.Phase == bbPhaseRestoring {
+		e.restoreOld(ctx, j, lg)
+		j.Phase = bbPhaseDone
+		j.Note = "rolled back"
+		return e.store.PutRebuildJournal(j)
+	}
 	j.Phase = bbPhaseCompensating
 	if err := e.store.PutRebuildJournal(j); err != nil {
 		return fmt.Errorf("saving rebuild journal: %w", err)
@@ -941,48 +986,76 @@ func (e *Engine) rollBack(ctx context.Context, j *rebuildJournal, lg bbLog) erro
 			}
 		}
 	}
-	// The replacement now holds none of the data. Prove it, then remove it.
+	// The replacement now holds none of the data. Prove that, and that it
+	// is this rebuild's replacement, before every destroy attempt.
 	if j.NewCTID > 0 {
-		if _, err := e.cm.Status(ctx, j.NewCTID); err == nil {
+		prove := func() error {
+			if err := e.proveCT(ctx, j.NewCTID, j.Marker, j.NewRootGUID); err != nil {
+				return err
+			}
 			held, err := e.holdsPreserved(ctx, j.NewCTID, j.guids())
 			if err != nil || held {
 				return fmt.Errorf("CT %d may still hold preserved data (%v); not destroying it", j.NewCTID, err)
 			}
-			if err := e.destroyWithRetry(ctx, j.NewCTID, func(f string, a ...interface{}) { lg("warn", f, a...) }); err != nil {
-				return fmt.Errorf("destroying CT %d: %w", j.NewCTID, err)
-			}
-			lg("info", "Removed the new container CT %d", j.NewCTID)
-		} else if !isContainerGone(err) {
-			return fmt.Errorf("reading CT %d: %w", j.NewCTID, err)
+			return nil
 		}
-	}
-	// Restore from the recorded state, even if clearing onboot was never
-	// confirmed (setting it again is harmless).
-	if j.FenceRecorded && j.OldOnBoot {
-		if err := e.cm.UpdateConfig(ctx, j.OldCTID, url.Values{"onboot": {"1"}}); err != nil {
-			lg("warn", "Could not turn start-at-boot back on for CT %d: %v", j.OldCTID, err)
+		if err := e.destroyProven(ctx, j.NewCTID, prove, lg); err != nil {
+			return fmt.Errorf("removing the new container CT %d: %w", j.NewCTID, err)
 		}
+		lg("info", "Removed the new container CT %d", j.NewCTID)
 	}
-	if j.FenceRecorded && j.OldWasRunning {
-		if err := e.cm.Start(ctx, j.OldCTID); err != nil {
-			lg("warn", "Could not restart the old container CT %d: %v", j.OldCTID, err)
-		}
+	// Record the outcome, with the volumes' new names, before restoring the
+	// old container, so a restart finishes the restore.
+	inst, err := e.rolledBackInstall(j, lg)
+	if err != nil {
+		return err
 	}
+	j.Phase = bbPhaseRestoring
+	if err := e.store.FinishRollback(j, inst); err != nil {
+		return fmt.Errorf("recording the rollback: %w", err)
+	}
+	e.restoreOld(ctx, j, lg)
 	j.Phase = bbPhaseDone
 	j.Note = "rolled back"
 	e.saveJournal(j, lg)
-	e.syncInstallVolumeIDs(j, lg)
 	return nil
 }
 
-// syncInstallVolumeIDs records the names the volumes have after a
-// rollback: PVE renames a volume each time it changes owner, so one moved
-// there and back has a new name in the old container.
-func (e *Engine) syncInstallVolumeIDs(j *rebuildJournal, lg bbLog) {
+// restoreOld gives the old container back its tags, start-at-boot and
+// running state as recorded when it was fenced.
+func (e *Engine) restoreOld(ctx context.Context, j *rebuildJournal, lg bbLog) {
+	params := url.Values{}
+	if j.FenceRecorded && j.OldOnBoot {
+		params.Set("onboot", "1")
+	}
+	if j.OldMarked {
+		if j.OldTags != "" {
+			params.Set("tags", j.OldTags)
+		} else {
+			params.Set("delete", "tags")
+		}
+	}
+	if len(params) > 0 {
+		if err := e.cm.UpdateConfig(ctx, j.OldCTID, params); err != nil {
+			lg("warn", "Could not restore the settings of CT %d: %v", j.OldCTID, err)
+		}
+	}
+	if j.FenceRecorded && j.OldWasRunning {
+		if st, err := e.cm.Status(ctx, j.OldCTID); err == nil && st == "stopped" {
+			if err := e.cm.Start(ctx, j.OldCTID); err != nil {
+				lg("warn", "Could not restart the old container CT %d: %v", j.OldCTID, err)
+			}
+		}
+	}
+}
+
+// rolledBackInstall returns the install with the names its volumes have
+// after a rollback (PVE renames a volume each time it changes owner, so one
+// moved there and back has a new name), or nil if none changed.
+func (e *Engine) rolledBackInstall(j *rebuildJournal, lg bbLog) (*Install, error) {
 	inst, err := e.store.GetInstall(j.InstallID)
 	if err != nil {
-		lg("error", "Could not read install %s to record its volume names (%s): %v", j.InstallID, j.describe(), err)
-		return
+		return nil, fmt.Errorf("reading install %s to record its volume names: %w", j.InstallID, err)
 	}
 	changed := false
 	for _, v := range j.Volumes {
@@ -995,11 +1068,10 @@ func (e *Engine) syncInstallVolumeIDs(j *rebuildJournal, lg bbLog) {
 			}
 		}
 	}
-	if changed {
-		if err := e.store.UpdateInstall(inst); err != nil {
-			lg("error", "Could not record the new volume names (%s): %v", j.describe(), err)
-		}
+	if !changed {
+		return nil, nil
 	}
+	return inst, nil
 }
 
 // hasWritableBind reports whether any bind mount is writable.
@@ -1047,15 +1119,37 @@ func (e *Engine) commitBuildBeside(ictx *installContext, inst *Install, app *cat
 	job.UpdatedAt = now
 	job.CompletedAt = &now
 	j.Phase = bbPhaseRetirePending
+	j.ActivatePending = true
+	j.FinalTags = buildTags("appstore;managed", job.ExtraTags)
+	j.NewOnBoot = job.OnBoot
 	if err := e.store.CommitBuildBeside(job, &updated, j); err != nil {
+		// A commit can fail after it took effect (an I/O error on the
+		// reply). Believe the database, not the error.
+		if e.committed(job.ID) {
+			ictx.log("warn", "Saving the result reported %v, but it was saved", err)
+			*inst = updated
+			ictx.info("State: %s", StateCompleted)
+			return
+		}
 		job.State = prevState
 		job.CompletedAt = nil
 		j.Phase = bbPhaseWritten
+		j.ActivatePending = false
 		e.failAfterWrite(ictx, fmt.Sprintf("saving the result failed: %v", err))
 		return
 	}
 	*inst = updated
 	ictx.info("State: %s", StateCompleted)
+}
+
+// committed reports whether the database holds jobID's build-beside commit.
+func (e *Engine) committed(jobID string) bool {
+	job, err := e.store.GetJob(jobID)
+	if err != nil || job.State != StateCompleted {
+		return false
+	}
+	j, err := e.store.GetRebuildJournal(jobID)
+	return err == nil && j != nil && j.Phase == bbPhaseRetirePending
 }
 
 // rebuiltInstall is inst as a successful rebuild leaves it.
@@ -1086,13 +1180,18 @@ func rebuiltInstall(inst *Install, job *Job, app *catalog.AppManifest) Install {
 	return updated
 }
 
-// retireOld destroys the old container of a committed rebuild, once it is
-// proven to be the same container (by MAC), stopped, and holding none of
-// the preserved volumes. On any doubt it leaves it and returns an error;
-// the journal stays retire_pending and the removal is retried later.
+// retireOld settles the debt of a committed rebuild: it applies the
+// replacement's final tags and start-at-boot, then destroys the old
+// container once it is proven to be this rebuild's old container (its tag,
+// root disk and MAC), stopped, and holding none of the preserved volumes.
+// The proof is repeated before every destroy attempt. On any doubt it
+// returns an error; the journal stays retire_pending and is retried later.
 func (e *Engine) retireOld(ctx context.Context, j *rebuildJournal, lg bbLog) error {
 	if j.Phase != bbPhaseRetirePending {
 		return fmt.Errorf("rebuild %s is %s, not committed", j.JobID, j.Phase)
+	}
+	if err := e.activateNew(ctx, j, lg); err != nil {
+		return fmt.Errorf("finishing the new container CT %d: %w", j.NewCTID, err)
 	}
 	status, err := e.cm.Status(ctx, j.OldCTID)
 	if err != nil {
@@ -1107,24 +1206,30 @@ func (e *Engine) retireOld(ctx context.Context, j *rebuildJournal, lg bbLog) err
 	if status != "stopped" {
 		return fmt.Errorf("CT %d is %s; it was stopped for the rebuild, so something started it again", j.OldCTID, status)
 	}
-	cfg, err := e.cm.GetConfigCurrent(ctx, j.OldCTID)
-	if err != nil {
-		return fmt.Errorf("reading CT %d config: %w", j.OldCTID, err)
-	}
-	if j.OldHWAddr != "" {
-		net0, _ := cfg["net0"].(string)
-		if !strings.EqualFold(extractHWAddr(net0), j.OldHWAddr) {
-			return fmt.Errorf("CT %d no longer has MAC %s; it may be a different container", j.OldCTID, j.OldHWAddr)
+	prove := func() error {
+		if err := e.proveCT(ctx, j.OldCTID, j.Marker, j.OldRootGUID); err != nil {
+			return err
 		}
+		cfg, err := e.cm.GetConfigCurrent(ctx, j.OldCTID)
+		if err != nil {
+			return fmt.Errorf("reading CT %d config: %w", j.OldCTID, err)
+		}
+		if j.OldHWAddr != "" {
+			net0, _ := cfg["net0"].(string)
+			if !strings.EqualFold(extractHWAddr(net0), j.OldHWAddr) {
+				return fmt.Errorf("CT %d no longer has MAC %s; it may be a different container", j.OldCTID, j.OldHWAddr)
+			}
+		}
+		held, err := e.holdsPreserved(ctx, j.OldCTID, j.guids())
+		if err != nil {
+			return err
+		}
+		if held {
+			return fmt.Errorf("CT %d still refers to a preserved volume", j.OldCTID)
+		}
+		return nil
 	}
-	held, err := e.holdsPreserved(ctx, j.OldCTID, j.guids())
-	if err != nil {
-		return err
-	}
-	if held {
-		return fmt.Errorf("CT %d still refers to a preserved volume", j.OldCTID)
-	}
-	if err := e.destroyWithRetry(ctx, j.OldCTID, func(f string, a ...interface{}) { lg("warn", f, a...) }); err != nil {
+	if err := e.destroyProven(ctx, j.OldCTID, prove, lg); err != nil {
 		return err
 	}
 	j.Phase = bbPhaseDone
@@ -1142,7 +1247,10 @@ func (e *Engine) reownBindMounts(ictx *installContext) error {
 	}
 	var binds []MountPointOption
 	for _, mp := range ictx.job.MountPoints {
-		if mp.Type == "bind" {
+		// A read-only mount still lets chown change the host folder, so
+		// only writable ones are re-owned (hasWritableBind marks those as
+		// shared data).
+		if mp.Type == "bind" && !mp.ReadOnly {
 			binds = append(binds, MountPointOption{Index: mp.Index, Type: mp.Type, HostPath: mp.HostPath,
 				MountPath: mp.MountPath, ReadOnly: mp.ReadOnly, SharedHostPath: mp.SharedHostPath})
 		}
@@ -1178,13 +1286,19 @@ func (e *Engine) recoverRebuilds(journals []*rebuildJournal) {
 		default:
 			lg("warn", "The service restarted during the rebuild (%s); rolling back", j.Phase)
 			// A replacement created just before the restart may not be in the
-			// journal yet; the job row records it. It holds no volumes then,
-			// because moves only start once the journal has it.
-			if job, err := e.store.GetJob(j.JobID); err == nil && j.NewCTID == 0 {
-				if job.CreatedCTID > 0 {
-					j.NewCTID = job.CreatedCTID
-				} else if job.CTID > 0 && job.CTID != j.OldCTID {
-					lg("warn", "CT %d was allocated but never confirmed created; not destroying it. Check it by hand.", job.CTID)
+			// journal yet. It holds no volumes then, because moves only start
+			// once the journal has it; it is ours only if it has our tag.
+			if j.NewCTID == 0 && j.CandidateCTID > 0 {
+				if _, err := e.cm.Status(ctx, j.CandidateCTID); err == nil {
+					if perr := e.proveCT(ctx, j.CandidateCTID, j.Marker, ""); perr == nil {
+						j.NewCTID = j.CandidateCTID
+					} else {
+						lg("warn", "CT %d was allocated for the replacement but is not tagged %s (%v); not touching it", j.CandidateCTID, j.Marker, perr)
+					}
+				} else if !isContainerGone(err) {
+					e.needsAttention(ctx, j, j.InstallID, fmt.Sprintf("cannot tell whether the replacement CT %d was created: %v", j.CandidateCTID, err), lg)
+					cancel()
+					continue
 				}
 			}
 			if err := e.rollBack(ctx, j, lg); err != nil {
@@ -1195,4 +1309,230 @@ func (e *Engine) recoverRebuilds(journals []*rebuildJournal) {
 		}
 		cancel()
 	}
+}
+
+// rootGUID returns the ZFS guid of ctid's root disk, or "" when its storage
+// has none.
+func (e *Engine) rootGUID(ctx context.Context, ctid int) (string, error) {
+	cfg, err := e.cm.GetConfigCurrent(ctx, ctid)
+	if err != nil {
+		return "", err
+	}
+	s, _ := cfg["rootfs"].(string)
+	vol := strings.SplitN(s, ",", 2)[0]
+	if vol == "" {
+		return "", fmt.Errorf("CT %d has no root disk", ctid)
+	}
+	id, err := e.cm.VolumeIdentity(ctx, vol)
+	if errors.Is(err, ErrNoVolumeIdentity) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return id.GUID, nil
+}
+
+// proveCT checks that ctid is the container a rebuild recorded: it carries
+// the rebuild's tag and, when one was recorded, the same root disk.
+func (e *Engine) proveCT(ctx context.Context, ctid int, marker, rootGUID string) error {
+	if marker == "" {
+		return fmt.Errorf("no identity was recorded for CT %d", ctid)
+	}
+	cfg, err := e.cm.GetConfigCurrent(ctx, ctid)
+	if err != nil {
+		return fmt.Errorf("reading CT %d config: %w", ctid, err)
+	}
+	if tags, _ := cfg["tags"].(string); !hasTag(tags, marker) {
+		return fmt.Errorf("CT %d is not tagged %s; it may be a different container", ctid, marker)
+	}
+	if rootGUID != "" {
+		g, err := e.rootGUID(ctx, ctid)
+		if err != nil {
+			return fmt.Errorf("identifying the root disk of CT %d: %w", ctid, err)
+		}
+		if g != rootGUID {
+			return fmt.Errorf("CT %d's root disk is not the one recorded; it may be a different container", ctid)
+		}
+	}
+	return nil
+}
+
+// destroyProven destroys ctid after it is stopped and prove passes, and
+// repeats both before every retry: a destroy whose reply was lost may have
+// worked, and the ID may already belong to another container. A container
+// that is gone counts as destroyed.
+func (e *Engine) destroyProven(ctx context.Context, ctid int, prove func() error, lg bbLog) error {
+	var err error
+	for attempt := 0; attempt < destroyAttempts; attempt++ {
+		if attempt > 0 {
+			retrySleep(3 * time.Second)
+		}
+		status, serr := e.cm.Status(ctx, ctid)
+		if serr != nil {
+			if isContainerGone(serr) {
+				return nil
+			}
+			return fmt.Errorf("reading CT %d: %w", ctid, serr)
+		}
+		if status != "stopped" {
+			return fmt.Errorf("CT %d is %s, not stopped", ctid, status)
+		}
+		if perr := prove(); perr != nil {
+			return perr
+		}
+		err = e.cm.Destroy(ctx, ctid)
+		if err == nil || isContainerGone(err) {
+			return nil
+		}
+		lg("warn", "Destroy attempt %d for CT %d failed: %v", attempt+1, ctid, err)
+	}
+	return err
+}
+
+// activateNew applies a committed replacement's final tags (without the
+// rebuild's tag) and start-at-boot.
+func (e *Engine) activateNew(ctx context.Context, j *rebuildJournal, lg bbLog) error {
+	if !j.ActivatePending {
+		return nil
+	}
+	if err := e.proveCT(ctx, j.NewCTID, j.Marker, j.NewRootGUID); err != nil {
+		// Applied before, but not recorded?
+		if !e.activated(ctx, j) {
+			return err
+		}
+	} else {
+		params := url.Values{}
+		if j.FinalTags != "" {
+			params.Set("tags", j.FinalTags)
+		} else {
+			params.Set("delete", "tags")
+		}
+		if j.NewOnBoot {
+			params.Set("onboot", "1")
+		}
+		if err := e.cm.UpdateConfig(ctx, j.NewCTID, params); err != nil {
+			return err
+		}
+	}
+	j.ActivatePending = false
+	if err := e.store.PutRebuildJournal(j); err != nil {
+		j.ActivatePending = true
+		return fmt.Errorf("saving rebuild journal: %w", err)
+	}
+	return nil
+}
+
+// activated reports whether the replacement already has its final settings.
+func (e *Engine) activated(ctx context.Context, j *rebuildJournal) bool {
+	if j.NewRootGUID == "" {
+		return false
+	}
+	if g, err := e.rootGUID(ctx, j.NewCTID); err != nil || g != j.NewRootGUID {
+		return false
+	}
+	cfg, err := e.cm.GetConfigCurrent(ctx, j.NewCTID)
+	if err != nil {
+		return false
+	}
+	tags, _ := cfg["tags"].(string)
+	return tags == j.FinalTags && (!j.NewOnBoot || isTrue(cfg["onboot"]))
+}
+
+func tagList(tags string) []string {
+	return strings.FieldsFunc(tags, func(r rune) bool { return r == ';' || r == ',' || r == ' ' })
+}
+
+func hasTag(tags, tag string) bool {
+	for _, t := range tagList(tags) {
+		if strings.EqualFold(t, tag) {
+			return true
+		}
+	}
+	return false
+}
+
+func addTag(tags, tag string) string {
+	if hasTag(tags, tag) {
+		return tags
+	}
+	if tags == "" {
+		return tag
+	}
+	return tags + ";" + tag
+}
+
+// mountOptions parses a mount point value ("vol,mp=/x,ro=1") into its options.
+func mountOptions(v string) map[string]string {
+	opts := map[string]string{}
+	parts := strings.Split(v, ",")
+	for _, p := range parts[1:] {
+		if k, val, ok := strings.Cut(p, "="); ok {
+			opts[k] = val
+		}
+	}
+	return opts
+}
+
+func access(ro bool) string {
+	if ro {
+		return "read-only"
+	}
+	return "writable"
+}
+
+// sameVolumeLayout checks that app declares the install's data volumes as
+// recorded: none added or removed, same type, path, access and size, in the
+// same order. A volume the user replaced with a host folder is recorded as a
+// bind mount and stays one.
+func sameVolumeLayout(recorded []MountPoint, app *catalog.AppManifest) error {
+	byName := map[string]MountPoint{}
+	for _, mp := range recorded {
+		byName[mp.Name] = mp
+	}
+	declared := map[string]bool{}
+	var order []string
+	for _, vs := range app.Volumes {
+		typ := vs.Type
+		if typ == "" {
+			typ = "volume"
+		}
+		rec, ok := byName[vs.Name]
+		if !ok {
+			if typ == "volume" {
+				return fmt.Errorf("adds data volume %s", vs.Name)
+			}
+			continue
+		}
+		declared[vs.Name] = true
+		order = append(order, vs.Name)
+		if rec.Type != "volume" {
+			continue
+		}
+		switch {
+		case typ != "volume":
+			return fmt.Errorf("turns data volume %s into a %s mount", vs.Name, typ)
+		case vs.MountPath != rec.MountPath:
+			return fmt.Errorf("moves data volume %s from %s to %s", vs.Name, rec.MountPath, vs.MountPath)
+		case vs.ReadOnly != rec.ReadOnly:
+			return fmt.Errorf("makes data volume %s %s", vs.Name, access(vs.ReadOnly))
+		case rec.SizeGB != 0 && vs.SizeGB != rec.SizeGB:
+			return fmt.Errorf("changes the size of data volume %s from %d GB to %d GB", vs.Name, rec.SizeGB, vs.SizeGB)
+		}
+	}
+	var recOrder []string
+	sorted := append([]MountPoint(nil), recorded...)
+	sort.SliceStable(sorted, func(a, b int) bool { return sorted[a].Index < sorted[b].Index })
+	for _, mp := range sorted {
+		if mp.Type == "volume" && !declared[mp.Name] {
+			return fmt.Errorf("removes data volume %s", mp.Name)
+		}
+		if declared[mp.Name] {
+			recOrder = append(recOrder, mp.Name)
+		}
+	}
+	if !sameStrings(order, recOrder) {
+		return fmt.Errorf("reorders its volumes (%s, was %s)", strings.Join(order, ", "), strings.Join(recOrder, ", "))
+	}
+	return nil
 }

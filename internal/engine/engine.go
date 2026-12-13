@@ -349,13 +349,18 @@ func (e *Engine) recoverOrphan(o *Job) {
 // create (for example the install's existing container during a rebuild) is
 // never touched here.
 func (e *Engine) CancelJob(jobID string) error {
+	// Cancel under e.mu: a build-beside rebuild removes its entry under the
+	// same lock at its commit boundary, so a cancel is either seen before the
+	// commit or refused.
 	e.mu.Lock()
 	cancel, ok := e.cancels[jobID]
+	if ok {
+		cancel()
+	}
 	e.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("job %q is not running", jobID)
 	}
-	cancel()
 
 	job, err := e.store.GetJob(jobID)
 	if err == nil && job.CreatedCTID > 0 {
@@ -420,6 +425,9 @@ func (e *Engine) RestartContainer(ctx context.Context, installID string) error {
 	}
 	if inst.Status == "uninstalled" || inst.CTID == 0 {
 		return fmt.Errorf("install %q has no active container", installID)
+	}
+	if err := e.refuseIfRebuildUnfinished("restart "+inst.AppName, installID); err != nil {
+		return err
 	}
 	if err := e.cm.Shutdown(ctx, inst.CTID, 30); err != nil {
 		// Fallback to force stop
@@ -520,6 +528,9 @@ func (e *Engine) StartInstall(req InstallRequest) (*Job, error) {
 		cur, err := e.store.GetInstall(inst.ID)
 		if err != nil || cur.Status == "uninstalled" {
 			return nil, fmt.Errorf("install %q changed while preparing the replacement; retry", inst.ID)
+		}
+		if err := e.refuseIfRebuildUnfinished("replace "+inst.AppName, inst.ID); err != nil {
+			return nil, err
 		}
 		existing = cur
 	}
@@ -782,6 +793,9 @@ func (e *Engine) PurgeInstall(installID string) error {
 	}
 	if inst.Status != "uninstalled" {
 		return fmt.Errorf("can only purge uninstalled records (status is %q)", inst.Status)
+	}
+	if err := e.refuseIfRebuildUnfinished("delete this install record", installID); err != nil {
+		return err
 	}
 	return e.store.DeleteInstall(inst.ID)
 }
@@ -1154,6 +1168,9 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
+	}
+	if err := e.refuseIfRebuildUnfinished("reinstall "+inst.AppName, installID); err != nil {
+		return nil, err
 	}
 	if inst.Status != "uninstalled" {
 		return nil, fmt.Errorf("install %q is not uninstalled (status: %s)", installID, inst.Status)

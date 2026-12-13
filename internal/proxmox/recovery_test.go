@@ -179,3 +179,17 @@ func TestParseZFSListRejectsOddLines(t *testing.T) {
 		t.Errorf("empty: %v %v", got, err)
 	}
 }
+
+// Only answers PVE gives before any handler code forks a task prove that no
+// move started. A 500 can come from fork_worker after the worker was
+// released, so it does not.
+func TestRefusedBeforeTask(t *testing.T) {
+	for code, want := range map[int]bool{400: true, 403: true, 500: false, 502: false, 595: false, 596: false} {
+		if got := refusedBeforeTask(&ProxmoxError{StatusCode: code}); got != want {
+			t.Errorf("HTTP %d: refusedBeforeTask = %v, want %v", code, got, want)
+		}
+	}
+	if refusedBeforeTask(errors.New("connection reset")) {
+		t.Error("a transport error must not count as refused")
+	}
+}
