@@ -488,7 +488,7 @@ func TestRenderOutputTemplateDoesNotRescanValues(t *testing.T) {
 		"{{IP}}/{{missing}}/x":   "10.0.0.5//x",
 	}
 	for tmpl, want := range cases {
-		if got := renderOutputTemplate(tmpl, "10.0.0.5", inputs); got != want {
+		if got := renderOutputTemplate(tmpl, "10.0.0.5", 126, inputs); got != want {
 			t.Errorf("render(%q) = %q, want %q", tmpl, got, want)
 		}
 	}

@@ -167,7 +167,7 @@ export function StackDetailView({ id, requireAuth }: { id: string; requireAuth: 
                     <a href={v} target="_blank" rel="noreferrer" className="text-primary hover:underline">{v}</a>
                   </div>
                 )
-                : <OutputRow key={`${app.app_id}-${k}`} label={`${app.app_id}.${k}`} value={v} secret={secret} />
+                : <OutputRow key={`${detail.id}:${app.app_id}:${k}`} label={`${app.app_id}.${k}`} value={v} secret={secret} />
             }))}
           </div>
         </div>

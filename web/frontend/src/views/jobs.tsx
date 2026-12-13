@@ -204,7 +204,7 @@ function JobOutputs({ appId, outputs }: { appId: string; outputs: Record<string,
   return (
     <InfoCard title="Outputs">
       {Object.entries(outputs).map(([k, v]) => (
-        <OutputRow key={k} label={app?.outputs?.find(o => o.key === k)?.label || k} value={v} secret={isSecretOutput(k, app)} />
+        <OutputRow key={`${appId}:${k}`} label={app?.outputs?.find(o => o.key === k)?.label || k} value={v} secret={isSecretOutput(k, app)} />
       ))}
     </InfoCard>
   )

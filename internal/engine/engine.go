@@ -2450,7 +2450,7 @@ func (e *Engine) runStackInstallWithHWAddr(bgCtx context.Context, job *Job, stac
 	for i, app := range apps {
 		manifest := manifests[i]
 		for _, out := range manifest.Outputs {
-			value := renderOutputTemplate(out.Value, ip, app.Inputs)
+			value := renderOutputTemplate(out.Value, ip, ctid, app.Inputs)
 			allOutputs[app.AppID+"."+out.Key] = value
 			if apps[i].Outputs == nil {
 				apps[i].Outputs = make(map[string]string)

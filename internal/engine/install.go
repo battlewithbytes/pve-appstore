@@ -955,16 +955,22 @@ func stepHealthcheck(ctx *installContext) error {
 var unresolvedPlaceholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
 
 // renderOutputTemplate fills the {{name}} placeholders of a manifest output
-// template in one pass: {{ip}}/{{IP}} become the container IP and {{key}} an
-// input value. A placeholder with no value becomes empty. Values are inserted
+// template in one pass: {{ip}}/{{IP}} become the container IP, {{ctid}} the
+// container ID and {{key}} an input value. A placeholder with no value becomes empty. Values are inserted
 // as-is and never scanned again, so a password such as "a{{b}}c" survives.
-func renderOutputTemplate(tmpl, ip string, inputs map[string]string) string {
+func renderOutputTemplate(tmpl, ip string, ctid int, inputs map[string]string) string {
 	return unresolvedPlaceholder.ReplaceAllStringFunc(tmpl, func(tok string) string {
-		name := tok[2 : len(tok)-2]
-		if name == "ip" || name == "IP" {
+		switch name := tok[2 : len(tok)-2]; name {
+		case "ip", "IP":
 			return ip
+		case "ctid", "CTID":
+			if ctid > 0 {
+				return strconv.Itoa(ctid)
+			}
+			return ""
+		default:
+			return inputs[name]
 		}
-		return inputs[name]
 	})
 }
 
@@ -993,7 +999,7 @@ func stepCollectOutputs(ctx *installContext) error {
 			ctx.info("Output: %s = (from provision)", out.Label)
 			continue
 		}
-		value := renderOutputTemplate(out.Value, ip, ctx.job.Inputs)
+		value := renderOutputTemplate(out.Value, ip, ctx.job.CTID, ctx.job.Inputs)
 		outputs[out.Key] = value
 		if out.Secret {
 			ctx.info("Output: %s = (secret, hidden)", out.Label)

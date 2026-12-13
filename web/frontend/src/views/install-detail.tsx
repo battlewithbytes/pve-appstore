@@ -29,7 +29,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
   const fetchDetail = useCallback(() => {
     api.installDetail(id).then(d => {
       setDetail(d)
-      if (!appInfoRef.current) api.app(d.app_id).then(setAppInfo).catch(() => {})
+      if (appInfoRef.current?.id !== d.app_id) api.app(d.app_id).then(setAppInfo).catch(() => {})
     }).catch(e => setError(e.message))
   }, [id])
 
@@ -339,13 +339,12 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
         <div className="mt-4 bg-bg-card border border-border rounded-lg p-5">
           <h3 className="text-xs font-semibold text-text-muted mb-3 uppercase tracking-wider font-mono">Service URLs & Outputs</h3>
           {Object.entries(detail.outputs).map(([k, v]) => {
-            const spec = appInfo?.outputs?.find(o => o.key === k)
-            // appInfo is null until loaded (or on failure): isSecretOutput masks then.
-            const secret = isSecretOutput(k, appInfo)
-            // Older installs may have stored URLs with a literal {{ip}}; fill it in
-            // for display only, and never inside a secret.
-            const shown = !secret && detail.ip ? v.replace(/\{\{ip\}\}/g, detail.ip) : v
-            return <OutputRow key={k} label={spec?.label || k} value={shown} secret={secret} />
+            // Only metadata for this install's app counts; until it has loaded
+            // (or if it failed) isSecretOutput masks every output.
+            const meta = appInfo?.id === detail.app_id ? appInfo : null
+            const spec = meta?.outputs?.find(o => o.key === k)
+            // Keyed by install as well, so a revealed row never carries over.
+            return <OutputRow key={`${detail.id}:${k}`} label={spec?.label || k} value={v} secret={isSecretOutput(k, meta)} />
           })}
         </div>
       )}
