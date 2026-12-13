@@ -176,15 +176,27 @@ func (e *Engine) openJournalFor(installID string) (*rebuildJournal, error) {
 }
 
 // refuseIfRebuildUnfinished refuses an operation on an install whose earlier
-// rebuild stopped for a human or is still running.
+// rebuild stopped for a human or is still running. A rolled-back rebuild
+// whose old container is not yet restored is settled first, so the
+// operation acts on a proven container and its settings win over the
+// restore's. Callers hold the install's reservation.
 func (e *Engine) refuseIfRebuildUnfinished(op, installID string) error {
 	j, err := e.openJournalFor(installID)
 	if err != nil {
 		return fmt.Errorf("checking for an unfinished rebuild: %w", err)
 	}
-	// After a commit, or once a rollback is recorded, the data is settled;
-	// what remains (removing or restoring a container) is retried.
-	if j == nil || j.Phase == bbPhaseRetirePending || j.Phase == bbPhaseRestoring {
+	// After a commit the data is settled; what remains (removing the old
+	// container) is retried and acts only on a proven container.
+	if j == nil || j.Phase == bbPhaseRetirePending {
+		return nil
+	}
+	if j.Phase == bbPhaseRestoring {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if err := e.settleRestore(ctx, j, e.journalLog(j.JobID)); err != nil {
+			return &ErrRefused{Reason: fmt.Sprintf("cannot %s: CT %d could not be restored after an earlier rebuild (job %s) was rolled back: %v",
+				op, j.OldCTID, j.JobID, err)}
+		}
 		return nil
 	}
 	return &ErrRefused{Reason: fmt.Sprintf("cannot %s: an earlier rebuild (job %s) is unfinished (%s). %s",
@@ -430,7 +442,7 @@ func (e *Engine) buildBesidePreflight(ctx context.Context, inst *Install, job *J
 				return nil, refuse("the container CT %d left by an earlier rebuild could not be removed first: %v", prev.OldCTID, err)
 			}
 		case bbPhaseRestoring:
-			if err := e.finishRestore(ctx, prev, lg); err != nil {
+			if err := e.settleRestore(ctx, prev, lg); err != nil {
 				return nil, refuse("CT %d could not be restored after an earlier rebuild was rolled back: %v", prev.OldCTID, err)
 			}
 		default:
@@ -1080,9 +1092,23 @@ func (e *Engine) rollBack(ctx context.Context, j *rebuildJournal, lg bbLog) erro
 // and the restore is retried.
 var errRestorePending = errors.New("restoring the old container failed")
 
-// finishRestore restores the old container and closes the journal.
+// finishRestore restores the old container and closes the journal. An
+// error wraps errRestorePending (retry later) or errAmbiguous (the
+// container or its data is not where it should be: a human decides).
 func (e *Engine) finishRestore(ctx context.Context, j *rebuildJournal, lg bbLog) error {
+	// Another operation may have settled it meanwhile.
+	if cur, err := e.store.GetRebuildJournal(j.JobID); err != nil {
+		return fmt.Errorf("%w: reading rebuild journal: %v", errRestorePending, err)
+	} else if cur != nil && cur.Phase != bbPhaseRestoring {
+		*j = *cur
+		return nil
+	} else if cur != nil {
+		*j = *cur
+	}
 	if err := e.restoreOld(ctx, j); err != nil {
+		if errors.Is(err, errAmbiguous) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", errRestorePending, err)
 	}
 	j.Phase = bbPhaseDone
@@ -1093,30 +1119,73 @@ func (e *Engine) finishRestore(ctx context.Context, j *rebuildJournal, lg bbLog)
 	return nil
 }
 
-// restoreOld gives the old container back the start-at-boot and running
-// state recorded when it was fenced, once it is proven to be that container
-// and to hold every preserved volume where it was. It is safe to repeat.
-func (e *Engine) restoreOld(ctx context.Context, j *rebuildJournal) error {
-	if err := e.proveCT(ctx, j.OldCTID, j.OldRootGUID); err != nil {
-		return err
+// settleRestore finishes a pending restore; if the container or its data is
+// not where it should be, it stops for a human.
+func (e *Engine) settleRestore(ctx context.Context, j *rebuildJournal, lg bbLog) error {
+	err := e.finishRestore(ctx, j, lg)
+	if err != nil && errors.Is(err, errAmbiguous) {
+		e.needsAttention(ctx, j, j.InstallID, fmt.Sprintf("restoring the old container after a rollback: %v", err), lg)
 	}
-	cfg, err := e.cm.GetConfigCurrent(ctx, j.OldCTID)
+	return err
+}
+
+// journalLog logs to a rebuild's job outside the job.
+func (e *Engine) journalLog(jobID string) bbLog {
+	return func(level, msg string, args ...interface{}) {
+		m := fmt.Sprintf(msg, args...)
+		fmt.Printf("  engine:  rebuild %s: %s\n", jobID, m)
+		_ = e.store.AppendLog(&LogEntry{JobID: jobID, Timestamp: time.Now(), Level: level, Message: m})
+	}
+}
+
+// oldLayoutHolds checks, in the applied and the pending view (PVE applies
+// pending changes when it starts a container), that the old container is
+// the recorded one and that every preserved volume is at its key. A
+// mismatch wraps errAmbiguous.
+func (e *Engine) oldLayoutHolds(ctx context.Context, j *rebuildJournal) error {
+	if err := e.proveCT(ctx, j.OldCTID, j.OldRootGUID); err != nil {
+		return fmt.Errorf("%w: %v", errAmbiguous, err)
+	}
+	cur, err := e.cm.GetConfigCurrent(ctx, j.OldCTID)
 	if err != nil {
 		return fmt.Errorf("reading CT %d config: %w", j.OldCTID, err)
 	}
+	pend, err := e.cm.GetConfig(ctx, j.OldCTID)
+	if err != nil {
+		return fmt.Errorf("reading CT %d pending config: %w", j.OldCTID, err)
+	}
+	if fmt.Sprint(cur["rootfs"]) != fmt.Sprint(pend["rootfs"]) {
+		return fmt.Errorf("%w: CT %d has a pending change to its root disk", errAmbiguous, j.OldCTID)
+	}
 	for _, v := range j.Volumes {
-		s, _ := cfg[v.OldKey].(string)
-		vol := strings.SplitN(s, ",", 2)[0]
-		if vol == "" {
-			return fmt.Errorf("CT %d has no %s, where volume %s belongs", j.OldCTID, v.OldKey, v.Name)
+		c, _ := cur[v.OldKey].(string)
+		p, _ := pend[v.OldKey].(string)
+		vol := strings.SplitN(c, ",", 2)[0]
+		if vol == "" || c != p {
+			return fmt.Errorf("%w: CT %d %s does not hold volume %s, or has a pending change", errAmbiguous, j.OldCTID, v.OldKey, v.Name)
 		}
 		id, err := e.cm.VolumeIdentity(ctx, vol)
 		if err != nil {
 			return fmt.Errorf("identifying %s of CT %d: %w", vol, j.OldCTID, err)
 		}
 		if id.GUID != v.GUID {
-			return fmt.Errorf("CT %d %s is not volume %s", j.OldCTID, v.OldKey, v.Name)
+			return fmt.Errorf("%w: CT %d %s is not volume %s", errAmbiguous, j.OldCTID, v.OldKey, v.Name)
 		}
+	}
+	return nil
+}
+
+// restoreOld gives the old container back the start-at-boot and running
+// state recorded when it was fenced, once it is proven to be that container
+// and to hold every preserved volume where it was, now and after pending
+// changes. It is safe to repeat.
+func (e *Engine) restoreOld(ctx context.Context, j *rebuildJournal) error {
+	if err := e.oldLayoutHolds(ctx, j); err != nil {
+		return err
+	}
+	cfg, err := e.cm.GetConfigCurrent(ctx, j.OldCTID)
+	if err != nil {
+		return fmt.Errorf("reading CT %d config: %w", j.OldCTID, err)
 	}
 	if j.FenceRecorded && j.OldOnBoot && !isTrue(cfg["onboot"]) {
 		if err := e.cm.UpdateConfig(ctx, j.OldCTID, url.Values{"onboot": {"1"}}); err != nil {
@@ -1134,6 +1203,10 @@ func (e *Engine) restoreOld(ctx context.Context, j *rebuildJournal) error {
 			}
 			if st, err := e.cm.Status(ctx, j.OldCTID); err != nil || st != "running" {
 				return fmt.Errorf("CT %d did not start (%s, %v)", j.OldCTID, st, err)
+			}
+			// Starting applied any pending change: check the layout again.
+			if err := e.oldLayoutHolds(ctx, j); err != nil {
+				return err
 			}
 		}
 	}
@@ -1373,7 +1446,7 @@ func (e *Engine) recoverRebuilds(journals []*rebuildJournal) {
 		case bbPhaseWritten:
 			e.needsAttention(ctx, j, j.InstallID, "the service restarted after the new container was started; its data may have changed", lg)
 		case bbPhaseRestoring:
-			if err := e.finishRestore(ctx, j, lg); err != nil {
+			if err := e.settleRestore(ctx, j, lg); err != nil {
 				lg("warn", "Old container CT %d not restored yet: %v", j.OldCTID, err)
 			} else {
 				lg("info", "Old container CT %d restored", j.OldCTID)

@@ -473,7 +473,7 @@ export function UpdateDialog({ appName, ctid, currentVersion, newVersion, isRunn
         )}
 
         <p className="text-xs text-text-muted mb-4 font-mono">
-          A new container is built with the latest version. The data volumes and bind-mounted host folders move to it; anything else stored inside the current container (its OS, packages, files outside the volumes) is not carried over. The current container is removed only once the new one works. If the update fails before the new container starts, the current one is restored; if it fails after, both are left stopped for you to check. Data volumes must be on ZFS storage.
+          A new container is built with the latest version. The data volumes and bind-mounted host folders move to it; anything else stored inside the current container (its OS, packages, files outside the volumes) is not carried over. The current container is removed only once the new one works. If the update fails before the new container starts, the current one is restored; if it fails after, both are left stopped for you to check. The container's root disk, the new one's storage and the data volumes must be on ZFS.
         </p>
 
         <div className="flex gap-3 justify-end">

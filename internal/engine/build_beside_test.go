@@ -1030,8 +1030,8 @@ func TestRestoreRefusesAReusedCTID(t *testing.T) {
 	if running(f, 108) || f.cts[108].config["onboot"] != "0" || len(f.called("set 108")) != 0 {
 		t.Fatalf("a different container under the old ID was changed or started: %v", f.called(""))
 	}
-	if j := journalOf(t, dir, "j"); j.Phase != bbPhaseRestoring {
-		t.Fatalf("journal %s; the restore must stay open", j.Phase)
+	if j := journalOf(t, dir, "j"); j.Phase != bbPhaseNeedsAttention {
+		t.Fatalf("journal %s; a different container under the old ID is for a human", j.Phase)
 	}
 }
 
@@ -1120,9 +1120,19 @@ func TestRestoreWithoutVolumesRefusesAReusedCTID(t *testing.T) {
 	}
 	f.addCT(150, false, map[string]string{"onboot": "0"})
 	e.Close()
-	newSafetyEngine(t, dir, f)
+	e = newSafetyEngine(t, dir, f)
 	if running(f, 150) || f.cts[150].config["onboot"] != "0" {
 		t.Fatal("a different container under the old ID was changed or started")
+	}
+	// Nor through the API.
+	if err := e.StartContainer("inst-hello"); err == nil {
+		t.Error("start should be refused")
+	}
+	if err := e.RestartContainer(context.Background(), "inst-hello"); err == nil {
+		t.Error("restart should be refused")
+	}
+	if running(f, 150) {
+		t.Fatal("the API started a container that is not the install's")
 	}
 }
 
@@ -1153,4 +1163,77 @@ func TestStopForAHumanLeavesAReusedCTIDRunning(t *testing.T) {
 	if j := journalOf(t, dir, "job-w"); j.Phase != bbPhaseNeedsAttention {
 		t.Fatalf("journal %s", j.Phase)
 	}
+}
+
+// A pending restore is settled before another operation on the install,
+// so the operation's settings win: a later Reconfigure or Stop is not
+// undone by the restore.
+func TestOperationsDuringAPendingRestoreWin(t *testing.T) {
+	t.Run("reconfigure", func(t *testing.T) {
+		e, f, dir, _ := gitlabFixture(t)
+		f.mu.Lock()
+		f.cts[108].running = false
+		f.cts[108].config["onboot"] = "0"
+		f.mu.Unlock()
+		if err := e.store.PutRebuildJournal(restoringJournal(f)); err != nil {
+			t.Fatal(err)
+		}
+		off := false
+		if _, err := e.ReconfigureInstall("inst-gitlab", ReconfigureRequest{OnBoot: &off}); err != nil {
+			t.Fatalf("reconfigure: %v", err)
+		}
+		if j := journalOf(t, dir, "j"); j.Phase != bbPhaseDone {
+			t.Fatalf("journal %s; the restore should be settled first", j.Phase)
+		}
+		e.Close()
+		newSafetyEngine(t, dir, f)
+		if f.cts[108].config["onboot"] == "1" {
+			t.Fatal("the restore overwrote the later start-at-boot setting")
+		}
+	})
+	t.Run("stop", func(t *testing.T) {
+		e, f, dir, _ := gitlabFixture(t)
+		f.mu.Lock()
+		f.cts[108].running = false
+		f.mu.Unlock()
+		f.startErr = map[int]error{108: errorString("start failed")}
+		if err := e.store.PutRebuildJournal(restoringJournal(f)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.StopContainer("inst-gitlab"); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		f.mu.Lock()
+		f.startErr = nil
+		f.mu.Unlock()
+		e.Close()
+		newSafetyEngine(t, dir, f)
+		if running(f, 108) {
+			t.Fatal("the restore started a container the user stopped")
+		}
+		if j := journalOf(t, dir, "j"); j.Phase != bbPhaseDone {
+			t.Fatalf("journal %s", j.Phase)
+		}
+	})
+}
+
+// PVE applies pending changes when it starts a container, so a restore
+// checks the pending view too: a queued detach of a data volume stops it.
+func TestRestoreRefusesAPendingVolumeChange(t *testing.T) {
+	e, f, dir, _ := gitlabFixture(t)
+	f.mu.Lock()
+	f.cts[108].running = false
+	f.mu.Unlock()
+	j := restoringJournal(f)
+	f.mu.Lock()
+	f.cts[108].pendingDelete["mp1"] = true
+	f.mu.Unlock()
+	err := e.rollBack(context.Background(), j, nopLog)
+	if err == nil || !errors.Is(err, errAmbiguous) {
+		t.Fatalf("rollBack = %v, want a refusal for a human", err)
+	}
+	if len(f.called("start 108")) != 0 || len(f.called("set 108")) != 0 {
+		t.Fatalf("the restore changed or started CT 108: %v", f.called(""))
+	}
+	_ = dir
 }

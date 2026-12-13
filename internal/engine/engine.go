@@ -416,6 +416,16 @@ func (e *Engine) StopContainer(installID string) error {
 	if inst.Status == "uninstalled" || inst.CTID == 0 {
 		return fmt.Errorf("install %q has no active container", installID)
 	}
+	// A stop is always allowed, but a pending restore after a rolled-back
+	// rebuild must not start the container again afterwards.
+	if j, err := e.openJournalFor(installID); err != nil {
+		return fmt.Errorf("checking for an unfinished rebuild: %w", err)
+	} else if j != nil && j.Phase == bbPhaseRestoring && j.OldWasRunning {
+		j.OldWasRunning = false
+		if err := e.store.PutRebuildJournal(j); err != nil {
+			return fmt.Errorf("saving rebuild journal: %w", err)
+		}
+	}
 	return e.cm.Shutdown(context.Background(), inst.CTID, 30)
 }
 
@@ -794,6 +804,11 @@ func buildMountPoints(app *catalog.AppManifest, req InstallRequest, preserved []
 // PurgeInstall deletes an "uninstalled" install record from the database.
 // Only works on installs with status "uninstalled" (container already destroyed).
 func (e *Engine) PurgeInstall(installID string) error {
+	release, err := e.reserve("purge", installKey(installID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return fmt.Errorf("install %q not found", installID)
