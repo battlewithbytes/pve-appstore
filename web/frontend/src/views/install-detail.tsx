@@ -4,6 +4,8 @@ import type { InstallDetail, AppDetail, MountPoint, EditRequest, ReconfigureRequ
 import { Center, BackLink, Badge, StatusDot, ResourceCard, InfoCard, InfoRow, FormInput } from '../components/ui'
 import { formatUptime, formatBytes, formatBytesShort } from '../lib/format'
 import { STATUS, POLL_INTERVAL } from '../lib/constants'
+import { OutputRow } from '../components/output-row'
+import { isSecretOutput } from '../lib/outputs'
 import { TerminalModal } from '../components/terminal'
 import { useEscapeKey } from '../hooks/useEscapeKey'
 
@@ -19,6 +21,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
   const [updating, setUpdating] = useState(false)
   const [showConfigureDialog, setShowConfigureDialog] = useState(false)
   const [configuring, setConfiguring] = useState(false)
+  const [powerBusy, setPowerBusy] = useState(false)
 
   const appInfoRef = useRef(appInfo)
   useEffect(() => { appInfoRef.current = appInfo }, [appInfo])
@@ -26,7 +29,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
   const fetchDetail = useCallback(() => {
     api.installDetail(id).then(d => {
       setDetail(d)
-      if (!appInfoRef.current) api.app(d.app_id).then(setAppInfo).catch(() => {})
+      if (appInfoRef.current?.id !== d.app_id) api.app(d.app_id).then(setAppInfo).catch(() => {})
     }).catch(e => setError(e.message))
   }, [id])
 
@@ -37,6 +40,23 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
     const interval = setInterval(fetchDetail, POLL_INTERVAL.NORMAL)
     return () => clearInterval(interval)
   }, [fetchDetail, detail?.status])
+
+  const handlePower = (action: 'start' | 'stop' | 'restart') => {
+    requireAuth(async () => {
+      if (!detail) return
+      setPowerBusy(true)
+      try {
+        if (action === 'start') await api.startContainer(detail.id)
+        else if (action === 'stop') await api.stopContainer(detail.id)
+        else await api.restartContainer(detail.id)
+        fetchDetail()
+      } catch (e: unknown) {
+        alert(e instanceof Error ? e.message : `${action} failed`)
+      } finally {
+        setPowerBusy(false)
+      }
+    })
+  }
 
   const handleUninstall = (keepVolumeNames: string[], deleteBindPaths: string[]) => {
     requireAuth(async () => {
@@ -110,10 +130,13 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
           const reconfReq: ReconfigureRequest = {}
           if (req.cores) reconfReq.cores = req.cores
           if (req.memory_mb) reconfReq.memory_mb = req.memory_mb
+          if (req.onboot !== undefined) reconfReq.onboot = req.onboot
           if (req.inputs) reconfReq.inputs = req.inputs
           await api.reconfigure(detail.id, reconfReq)
           fetchDetail()
         } else {
+          // onboot is part of the edit request: the server applies it to the
+          // replacement container, and saves it only if the rebuild succeeds.
           // The rebuild banner the user confirmed states that the old container is destroyed.
           const j = await api.editInstall(detail.id, { ...req, acknowledge_data_loss: true })
           window.location.hash = `#/job/${j.id}`
@@ -183,6 +206,21 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
             <button onClick={handlePurge} className="px-4 py-2 text-sm font-mono border border-status-stopped/30 rounded-lg cursor-pointer text-status-stopped bg-status-stopped/10 hover:bg-status-stopped/20 transition-colors">
               Delete Record
             </button>
+          )}
+          {!isUninstalled && !isRunning && (
+            <button onClick={() => handlePower('start')} disabled={powerBusy} className="px-4 py-2 text-sm font-mono border-none rounded-lg cursor-pointer text-bg-primary bg-status-running hover:shadow-[0_0_20px_rgba(0,255,157,0.3)] transition-all disabled:opacity-50 font-semibold">
+              {powerBusy ? 'Starting...' : '▶ Start'}
+            </button>
+          )}
+          {!isUninstalled && isRunning && (
+            <>
+              <button onClick={() => handlePower('restart')} disabled={powerBusy} className="px-4 py-2 text-sm font-mono border border-border rounded-lg cursor-pointer text-text-primary bg-transparent hover:border-primary hover:text-primary transition-colors disabled:opacity-50">
+                {powerBusy ? '...' : '↻ Restart'}
+              </button>
+              <button onClick={() => handlePower('stop')} disabled={powerBusy} className="px-4 py-2 text-sm font-mono border border-status-stopped/30 rounded-lg cursor-pointer text-status-stopped bg-status-stopped/10 hover:bg-status-stopped/20 transition-colors disabled:opacity-50">
+                {powerBusy ? 'Stopping...' : '■ Stop'}
+              </button>
+            </>
           )}
           {!isUninstalled && (
             <button onClick={() => setShowConfigureDialog(true)} disabled={configuring} className="px-4 py-2 text-sm font-mono border border-border rounded-lg cursor-pointer text-text-primary bg-transparent hover:border-primary hover:text-primary transition-colors disabled:opacity-50">
@@ -301,8 +339,12 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
         <div className="mt-4 bg-bg-card border border-border rounded-lg p-5">
           <h3 className="text-xs font-semibold text-text-muted mb-3 uppercase tracking-wider font-mono">Service URLs & Outputs</h3>
           {Object.entries(detail.outputs).map(([k, v]) => {
-            const resolved = detail.ip ? v.replace(/\{\{ip\}\}/g, detail.ip) : v
-            return <InfoRow key={k} label={k} value={resolved} />
+            // Only metadata for this install's app counts; until it has loaded
+            // (or if it failed) isSecretOutput masks every output.
+            const meta = appInfo?.id === detail.app_id ? appInfo : null
+            const spec = meta?.outputs?.find(o => o.key === k)
+            // Keyed by install as well, so a revealed row never carries over.
+            return <OutputRow key={`${detail.id}:${k}`} label={spec?.label || k} value={v} secret={isSecretOutput(k, meta)} />
           })}
         </div>
       )}
@@ -456,6 +498,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
   const [memoryMB, setMemoryMB] = useState(String(detail.memory_mb))
   const [diskGB, setDiskGB] = useState(String(detail.disk_gb))
   const [bridge, setBridge] = useState(detail.bridge)
+  const [onboot, setOnboot] = useState(detail.onboot ?? true)
   const [inputs, setInputs] = useState<Record<string, string>>({ ...(detail.inputs || {}) })
   const [devices, setDevices] = useState<DevicePassthrough[]>(detail.devices || [])
   const [configDefaults, setConfigDefaults] = useState<ConfigDefaultsResponse | null>(null)
@@ -488,6 +531,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
   const memChanged = Number(memoryMB) !== detail.memory_mb
   const diskChanged = Number(diskGB) !== detail.disk_gb && Number(diskGB) > detail.disk_gb
   const bridgeChanged = bridge !== detail.bridge
+  const onbootChanged = onboot !== (detail.onboot ?? true)
 
   const devicesChanged = (() => {
     const cur = devices.filter(d => d.path.trim())
@@ -509,7 +553,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
     inp => !inp.reconfigurable && inputChanges[inp.key] !== undefined
   )
 
-  const hasChanges = coresChanged || memChanged || diskChanged || bridgeChanged || hasInputChanges || devicesChanged
+  const hasChanges = coresChanged || memChanged || diskChanged || bridgeChanged || onbootChanged || hasInputChanges || devicesChanged
 
   // Determine mode: live (reconfigure) vs rebuild (edit)
   const needsRebuild = diskChanged || bridgeChanged || devicesChanged || hasNonReconfigurableInputChange
@@ -521,6 +565,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
     if (memChanged) req.memory_mb = Number(memoryMB)
     if (diskChanged) req.disk_gb = Number(diskGB)
     if (bridgeChanged) req.bridge = bridge
+    if (onbootChanged) req.onboot = onboot
     if (hasInputChanges) {
       if (mode === 'live') {
         // Only send reconfigurable inputs for live mode
@@ -590,6 +635,10 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
               {bridgeOptions.map(b => <option key={b} value={b}>{b}</option>)}
             </select>
           </div>
+          <label className="flex items-center gap-3 cursor-pointer py-1">
+            <input type="checkbox" checked={onboot} onChange={e => setOnboot(e.target.checked)} className="w-4 h-4 accent-primary" />
+            <span className="text-sm text-text-secondary">Auto-start when Proxmox host boots</span>
+          </label>
         </div>
 
         {/* App inputs */}

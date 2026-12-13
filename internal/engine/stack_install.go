@@ -703,12 +703,7 @@ func (e *Engine) runStackInstall(bgCtx context.Context, job *Job, stackID, osTem
 	for i, app := range apps {
 		manifest := manifests[i]
 		for _, out := range manifest.Outputs {
-			value := out.Value
-			value = strings.ReplaceAll(value, "{{IP}}", ip)
-			value = strings.ReplaceAll(value, "{{ip}}", ip)
-			for k, v := range app.Inputs {
-				value = strings.ReplaceAll(value, "{{"+k+"}}", v)
-			}
+			value := renderOutputTemplate(out.Value, ip, ctid, app.Inputs)
 			allOutputs[app.AppID+"."+out.Key] = value
 			if apps[i].Outputs == nil {
 				apps[i].Outputs = make(map[string]string)

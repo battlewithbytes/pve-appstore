@@ -1,3 +1,4 @@
+import { copyToClipboard } from '../lib/clipboard'
 import { useState, useEffect } from 'react'
 import { api } from '../api'
 import type { ConfigDefaultsResponse, ExportResponse, ApplyPreviewResponse, InstallRequest, StackCreateRequest } from '../types'
@@ -39,7 +40,7 @@ export function ConfigView({ requireAuth }: { requireAuth: (cb: () => void) => v
     if (!exportData) return
     const data: Record<string, unknown> = { recipes: exportData.recipes }
     if (exportData.stacks && exportData.stacks.length > 0) data.stacks = exportData.stacks
-    await navigator.clipboard.writeText(JSON.stringify(data, null, 2))
+    await copyToClipboard(JSON.stringify(data, null, 2))
   }
 
   const handlePreview = () => {

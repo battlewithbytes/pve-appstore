@@ -83,9 +83,9 @@ function App() {
   const catalogStackMatch = hash.match(/^#\/catalog-stack\/(.+)$/)
 
   let content
-  if (jobMatch) content = <JobView id={jobMatch[1]} />
-  else if (installMatch) content = <InstallDetailView id={installMatch[1]} requireAuth={requireAuth} />
-  else if (stackMatch) content = <StackDetailView id={stackMatch[1]} requireAuth={requireAuth} />
+  if (jobMatch) content = <JobView key={jobMatch[1]} id={jobMatch[1]} />
+  else if (installMatch) content = <InstallDetailView key={installMatch[1]} id={installMatch[1]} requireAuth={requireAuth} />
+  else if (stackMatch) content = <StackDetailView key={stackMatch[1]} id={stackMatch[1]} requireAuth={requireAuth} />
   else if (appMatch) content = <AppDetailView id={appMatch[1]} requireAuth={requireAuth} devMode={devMode} />
   else if (isInstalls) content = <InstallsList requireAuth={requireAuth} />
   else if (isStacks) content = <StacksList requireAuth={requireAuth} />

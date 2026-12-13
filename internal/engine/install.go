@@ -950,8 +950,40 @@ func stepHealthcheck(ctx *installContext) error {
 	return nil
 }
 
+// unresolvedPlaceholder matches any leftover {{...}} template token so it never
+// leaks to the UI when its source input/output was blank or undefined.
+var unresolvedPlaceholder = regexp.MustCompile(`\{\{[^{}]*\}\}`)
+
+// renderOutputTemplate fills the {{name}} placeholders of a manifest output
+// template in one pass: {{ip}}/{{IP}} become the container IP, {{ctid}} the
+// container ID and {{key}} an input value. A placeholder with no value becomes empty. Values are inserted
+// as-is and never scanned again, so a password such as "a{{b}}c" survives.
+func renderOutputTemplate(tmpl, ip string, ctid int, inputs map[string]string) string {
+	return unresolvedPlaceholder.ReplaceAllStringFunc(tmpl, func(tok string) string {
+		switch name := tok[2 : len(tok)-2]; name {
+		case "ip", "IP":
+			return ip
+		case "ctid", "CTID":
+			if ctid > 0 {
+				return strconv.Itoa(ctid)
+			}
+			return ""
+		default:
+			return inputs[name]
+		}
+	})
+}
+
 func stepCollectOutputs(ctx *installContext) error {
-	if len(ctx.manifest.Outputs) == 0 {
+	// Outputs the provision script emitted at runtime (@@APPLOG@@ level=output).
+	// These are authoritative — they reflect values observed inside the container
+	// (e.g. an auto-generated password) that templates can't know.
+	runtime := ctx.job.Outputs
+	if runtime == nil {
+		runtime = map[string]string{}
+	}
+
+	if len(ctx.manifest.Outputs) == 0 && len(runtime) == 0 {
 		ctx.info("No outputs defined")
 		return nil
 	}
@@ -961,15 +993,25 @@ func stepCollectOutputs(ctx *installContext) error {
 
 	outputs := make(map[string]string)
 	for _, out := range ctx.manifest.Outputs {
-		value := out.Value
-		// Replace template variables (support both {{IP}} and {{ip}})
-		value = strings.ReplaceAll(value, "{{IP}}", ip)
-		value = strings.ReplaceAll(value, "{{ip}}", ip)
-		for k, v := range ctx.job.Inputs {
-			value = strings.ReplaceAll(value, "{{"+k+"}}", v)
+		// A runtime-emitted value for this key wins over the manifest template.
+		if rv, ok := runtime[out.Key]; ok {
+			outputs[out.Key] = rv
+			ctx.info("Output: %s = (from provision)", out.Label)
+			continue
 		}
+		value := renderOutputTemplate(out.Value, ip, ctx.job.CTID, ctx.job.Inputs)
 		outputs[out.Key] = value
-		ctx.info("Output: %s = %s", out.Label, value)
+		if out.Secret {
+			ctx.info("Output: %s = (secret, hidden)", out.Label)
+		} else {
+			ctx.info("Output: %s = %s", out.Label, value)
+		}
+	}
+	// Preserve runtime-only outputs that aren't declared in the manifest.
+	for k, v := range runtime {
+		if _, ok := outputs[k]; !ok {
+			outputs[k] = v
+		}
 	}
 
 	ctx.job.Outputs = outputs

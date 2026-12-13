@@ -482,7 +482,8 @@ class BaseApp(ABC):
     # @sdk-group: Commands & System
 
     def run_command(self, cmd, check: bool = True, input_text: str = None,
-                    cwd: str = None, env: dict = None) -> subprocess.CompletedProcess:
+                    cwd: str = None, env: dict = None,
+                    quiet: bool = False) -> subprocess.CompletedProcess:
         """Run a command. The binary (cmd[0]) must be in permissions.commands.
 
         cmd can be a list like ["git", "clone", "..."] or a string like "git clone ...".
@@ -491,6 +492,11 @@ class BaseApp(ABC):
         If input_text is provided, it is written to the process's stdin.
         If cwd is provided, the command runs in that directory.
         If env is provided, the key-value pairs are merged into the environment.
+        If quiet=True, stdout is NOT forwarded line-by-line to the log. Output is
+        captured into a bounded ring buffer (last 200 lines) and surfaced only on
+        non-zero exit. Use this for commands with high-volume output (large
+        compiles, big apt installs) where per-line forwarding back-pressures the
+        host-side log writer and deadlocks the subprocess.
         """
         if isinstance(cmd, str):
             import shlex
@@ -498,10 +504,11 @@ class BaseApp(ABC):
         if not cmd:
             raise ValueError("empty command")
         self.permissions.check_command(cmd[0])
-        return self._run(cmd, check=check, input_text=input_text, cwd=cwd, env=env)
+        return self._run(cmd, check=check, input_text=input_text, cwd=cwd, env=env, quiet=quiet)
 
     def run_shell(self, cmd: str, check: bool = True, cwd: str = None,
-                  env: dict = None) -> subprocess.CompletedProcess:
+                  env: dict = None,
+                  quiet: bool = False) -> subprocess.CompletedProcess:
         """Run a shell command through bash. Use for pipes, redirects, and compound commands.
 
         The first command word must be in permissions.commands.
@@ -509,13 +516,15 @@ class BaseApp(ABC):
 
         If cwd is provided, the command runs in that directory.
         If env is provided, the key-value pairs are merged into the environment.
+        If quiet=True, see run_command -- same semantics. Recommended for any shell
+        invocation that runs a compile or other high-volume-output command.
         """
         if not cmd or not cmd.strip():
             raise ValueError("empty shell command")
         import shlex
         first_word = shlex.split(cmd)[0] if cmd.strip() else ""
         self.permissions.check_command(first_word)
-        return self._run(["bash", "-c", cmd], check=check, cwd=cwd, env=env)
+        return self._run(["bash", "-c", cmd], check=check, cwd=cwd, env=env, quiet=quiet)
 
     def run_installer_script(self, url: str) -> None:
         """Download and run a remote installer script."""
@@ -803,9 +812,28 @@ class BaseApp(ABC):
             return True
         return False
 
+    # Bounded ring buffer size when quiet=True. We keep enough lines that the
+    # tail-on-failure has real debugging value, but cap it so a multi-GB build
+    # log doesn't sit in memory.
+    _QUIET_TAIL_LINES = 200
+    # Longest line kept in quiet mode; the rest of a longer line is dropped, so
+    # the tail holds at most _QUIET_TAIL_LINES * _QUIET_LINE_CHARS characters.
+    _QUIET_LINE_CHARS = 4096
+
     def _run(self, cmd: list, check: bool = True, input_text: str = None,
-             cwd: str = None, env: dict = None) -> subprocess.CompletedProcess:
-        """Run a subprocess, streaming output line-by-line for real-time logging."""
+             cwd: str = None, env: dict = None,
+             quiet: bool = False) -> subprocess.CompletedProcess:
+        """Run a subprocess.
+
+        Default behavior (quiet=False): stream every non-progress output line to
+        self.log.info() for real-time visibility in the install log.
+
+        quiet=True: drain stdout into a bounded ring buffer (last 200 lines, each
+        cut to 4096 characters) and only surface the tail on non-zero exit. The
+        returned stdout is that tail, not the complete output. Use for commands that emit
+        thousands of lines (compiles, big apt installs) where per-line forwarding
+        deadlocks against host-side log back-pressure.
+        """
         # Force line-buffered stdout on child processes via _STDBUF_O.
         # Without this, C programs like dpkg/apt use full 4KB buffering when
         # not on a TTY, causing long silent gaps in the provision log.
@@ -831,12 +859,42 @@ class BaseApp(ABC):
         if input_text:
             proc.stdin.write(input_text)
             proc.stdin.close()
-        lines = []
-        for line in proc.stdout:
-            stripped = line.rstrip("\n")
-            lines.append(stripped)
-            if stripped.strip() and not self._is_progress_line(stripped):
-                self.log.info(stripped.strip())
+
+        if quiet:
+            # Drain into a fixed-size ring buffer; do NOT forward per-line.
+            # This is the deadlock fix: high-volume output can't back-pressure
+            # against a slow host log writer, because we never write per-line.
+            from collections import deque
+            ring = deque(maxlen=self._QUIET_TAIL_LINES)
+            cap = self._QUIET_LINE_CHARS
+            while True:
+                # Bounded reads: a single huge line never sits in memory whole.
+                chunk = proc.stdout.readline(cap)
+                if not chunk:
+                    break
+                if chunk.endswith("\n") or len(chunk) < cap:
+                    ring.append(chunk.rstrip("\n"))
+                    continue
+                dropped = 0
+                while True:
+                    rest = proc.stdout.readline(cap)
+                    if not rest:
+                        break
+                    dropped += len(rest.rstrip("\n"))
+                    if rest.endswith("\n"):
+                        break
+                ring.append(f"{chunk} ...[{dropped} more characters cut]" if dropped else chunk)
+            lines = list(ring)
+            tail_note = f"(quiet mode: last {len(lines)} lines)"
+        else:
+            lines = []
+            for line in proc.stdout:
+                stripped = line.rstrip("\n")
+                lines.append(stripped)
+                if stripped.strip() and not self._is_progress_line(stripped):
+                    self.log.info(stripped.strip())
+            tail_note = ""
+
         proc.wait()
         stdout = "\n".join(lines)
         result = subprocess.CompletedProcess(cmd, proc.returncode, stdout=stdout, stderr="")
@@ -844,9 +902,13 @@ class BaseApp(ABC):
             cmd_str = " ".join(cmd)
             if check:
                 raise RuntimeError(
-                    f"Command failed (exit {result.returncode}): {cmd_str}\n{stdout}"
+                    f"Command failed (exit {result.returncode}): {cmd_str}\n"
+                    f"{tail_note}\n{stdout}".strip()
                 )
             else:
                 # Non-critical: log warning and continue
                 self.log.warn(f"Command exited {result.returncode} (non-fatal): {cmd_str}")
+        elif quiet:
+            short_cmd = " ".join(cmd[:3]) + ("..." if len(cmd) > 3 else "")
+            self.log.info(f"Command done (quiet, exit 0): {short_cmd}")
         return result

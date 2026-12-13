@@ -6,6 +6,8 @@ import { api } from '../api'
 import type { Job, LogEntry } from '../types'
 import { Center, BackLink, StateBadge, InfoCard, InfoRow } from '../components/ui'
 import { JOB_STATE } from '../lib/constants'
+import { OutputRow } from '../components/output-row'
+import { isSecretOutput, useAppMetadata } from '../lib/outputs'
 
 /** xterm.js-based read-only log viewer for job provision output. */
 function JobLogTerminal({ jobId, done }: { jobId: string; done: boolean }) {
@@ -184,9 +186,7 @@ export function JobView({ id }: { id: string }) {
           {job.cores > 0 && <InfoRow label="Resources" value={`${job.cores}c / ${job.memory_mb}MB / ${job.disk_gb}GB`} />}
         </InfoCard>
         {done && job.outputs && Object.keys(job.outputs).length > 0 && (
-          <InfoCard title="Outputs">
-            {Object.entries(job.outputs).map(([k, v]) => <InfoRow key={k} label={k} value={v} />)}
-          </InfoCard>
+          <JobOutputs appId={job.app_id} outputs={job.outputs} />
         )}
       </div>
 
@@ -194,6 +194,19 @@ export function JobView({ id }: { id: string }) {
 
       <JobLogTerminal jobId={id} done={done} />
     </div>
+  )
+}
+
+// Job outputs, masked like an install's: everything stays masked until the
+// app's metadata says which outputs are secret.
+function JobOutputs({ appId, outputs }: { appId: string; outputs: Record<string, string> }) {
+  const app = useAppMetadata([appId])[appId]
+  return (
+    <InfoCard title="Outputs">
+      {Object.entries(outputs).map(([k, v]) => (
+        <OutputRow key={`${appId}:${k}`} label={app?.outputs?.find(o => o.key === k)?.label || k} value={v} secret={isSecretOutput(k, app)} />
+      ))}
+    </InfoCard>
   )
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/battlewithbytes/pve-appstore/internal/catalog"
 	"github.com/battlewithbytes/pve-appstore/internal/pct"
 )
 
@@ -416,5 +417,106 @@ func TestStackMountRecordsKeepSharedHostPath(t *testing.T) {
 	}
 	if len(create) != 1 || create[0].Storage != "fast-pool" {
 		t.Fatalf("create %+v", create)
+	}
+}
+
+// Review of the upstreamed start/stop, onboot and output-masking change.
+
+func TestEditOnbootIsNotAppliedWhenRebuildIsRefused(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(108, true, map[string]string{"mp0": "fast-pool:subvol-108-disk-1,mp=/etc/gitlab"})
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	inst := gitlabInstall(108)
+	inst.OnBoot = true
+	seedInstall(t, e, inst)
+	off := false
+	_, err := e.EditInstall("inst-gitlab", EditRequest{OnBoot: &off, Cores: 4, AcknowledgeDataLoss: true})
+	asRefused(t, err)
+	if got, _ := reopen(t, dir).GetInstall("inst-gitlab"); !got.OnBoot {
+		t.Fatal("onboot changed although the rebuild was refused")
+	}
+	if len(f.called("")) != 0 {
+		t.Fatalf("refused edit touched Proxmox: %v", f.called(""))
+	}
+}
+
+func TestEditOnbootIsSavedWithTheRebuild(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	inst := helloInstall(150)
+	inst.OnBoot = true
+	seedInstall(t, e, inst)
+	off := false
+	snap, err := e.EditInstall("inst-hello", EditRequest{OnBoot: &off, AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("EditInstall: %v", err)
+	}
+	if j := waitJob(t, e, snap.ID); j.State != StateCompleted || j.OnBoot {
+		t.Fatalf("job %s %q onboot=%v", j.State, j.Error, j.OnBoot)
+	}
+	if got, _ := reopen(t, dir).GetInstall("inst-hello"); got.OnBoot {
+		t.Fatal("onboot from the edit was not saved")
+	}
+}
+
+func TestReconfigureReportsAFailedSave(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	inst := helloInstall(150)
+	inst.OnBoot = true
+	seedInstall(t, e, inst)
+	if _, err := e.store.db.Exec(`CREATE TRIGGER block_install_update BEFORE UPDATE ON installs BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	if _, err := e.ReconfigureInstall("inst-hello", ReconfigureRequest{OnBoot: &off}); err == nil || !strings.Contains(err.Error(), "could not be saved") {
+		t.Fatalf("err = %v, want a save failure", err)
+	}
+}
+
+func TestRenderOutputTemplateDoesNotRescanValues(t *testing.T) {
+	inputs := map[string]string{"pw": "prefix{{literal_token}}suffix", "host": "{{pw}}"}
+	cases := map[string]string{
+		"{{pw}}":                 "prefix{{literal_token}}suffix",
+		"http://{{ip}}:{{port}}": "http://10.0.0.5:",
+		"{{host}}":               "{{pw}}",
+		"{{IP}}/{{missing}}/x":   "10.0.0.5//x",
+	}
+	for tmpl, want := range cases {
+		if got := renderOutputTemplate(tmpl, "10.0.0.5", 126, inputs); got != want {
+			t.Errorf("render(%q) = %q, want %q", tmpl, got, want)
+		}
+	}
+}
+
+func TestSecretOutputIsSavedExactlyAndNotLogged(t *testing.T) {
+	f := newPVEFake()
+	f.addCT(150, true, nil)
+	dir := t.TempDir()
+	e := newSafetyEngine(t, dir, f)
+	seedInstall(t, e, helloInstall(150))
+	m, _ := e.catalog.Get("hello-world")
+	m.Outputs = append(m.Outputs, catalog.OutputSpec{Key: "pw", Label: "Admin password", Value: "{{subtitle}}", Secret: true})
+	const secret = "s3cr3t{{ip}}x"
+	snap, err := e.Update("inst-hello", ReinstallRequest{Inputs: map[string]string{"subtitle": secret}, AcknowledgeDataLoss: true})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if j := waitJob(t, e, snap.ID); j.State != StateCompleted {
+		t.Fatalf("job %s %q", j.State, j.Error)
+	}
+	if got, _ := reopen(t, dir).GetInstall("inst-hello"); got.Outputs["pw"] != secret {
+		t.Fatalf("saved secret = %q, want %q", got.Outputs["pw"], secret)
+	}
+	logs, _ := e.store.GetLogs(snap.ID)
+	for _, l := range logs {
+		if strings.Contains(l.Message, "s3cr3t") {
+			t.Fatalf("secret written to job log: %q", l.Message)
+		}
 	}
 }
