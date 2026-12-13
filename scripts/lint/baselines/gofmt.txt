@@ -6,7 +6,7 @@ internal/devmode/resolve.go	10
 internal/devmode/resolve_test.go	2
 internal/devmode/scaffold.go	1
 internal/devmode/validate.go	4
-internal/engine/engine.go	126
+internal/engine/engine.go	103
 internal/engine/install.go	1
 internal/engine/job.go	166
 internal/engine/security.go	2

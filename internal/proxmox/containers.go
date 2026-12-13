@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -287,4 +288,60 @@ func deriveGateway(ip string) string {
 		return ip
 	}
 	return ip[:lastDot] + ".1"
+}
+
+// mountPointKeyRe matches the config keys MoveVolumeToCT may move: attached
+// mount points only. rootfs cannot be reassigned, and unusedN entries are never
+// moved by the appstore.
+var mountPointKeyRe = regexp.MustCompile(`^mp[0-9]+$`)
+
+// StartMoveVolumeToCT submits a reassignment of volume key of stopped
+// container ctid to targetCTID as targetKey on the same node (PVE move_volume
+// with target-vmid) and returns the task's UPID without waiting for it. PVE
+// renames the backing volume for the target, then removes the entry from the
+// source config, then adds it to the target with the same mount options:
+// separate steps, so a failed task does not mean nothing moved. A non-empty
+// digest or targetDigest makes PVE refuse if that container's config changed
+// since it was read. An error with an empty UPID does not prove PVE did not
+// accept the task (the response may have been lost).
+func (c *Client) StartMoveVolumeToCT(ctx context.Context, ctid int, key string, targetCTID int, targetKey, digest, targetDigest string) (string, error) {
+	if !mountPointKeyRe.MatchString(key) || !mountPointKeyRe.MatchString(targetKey) {
+		return "", fmt.Errorf("moving volume %q of container %d to %q: only mpN keys can be moved", key, ctid, targetKey)
+	}
+	if targetCTID == ctid {
+		return "", fmt.Errorf("moving volume %s of container %d: target is the same container", key, ctid)
+	}
+	path := fmt.Sprintf("/nodes/%s/lxc/%d/move_volume", c.node, ctid)
+	params := url.Values{
+		"volume":        {key},
+		"target-vmid":   {strconv.Itoa(targetCTID)},
+		"target-volume": {targetKey},
+	}
+	if digest != "" {
+		params.Set("digest", digest)
+	}
+	if targetDigest != "" {
+		params.Set("target-digest", targetDigest)
+	}
+	var upid string
+	if err := c.doRequest(ctx, "POST", path, params, &upid); err != nil {
+		return "", fmt.Errorf("moving volume %s of container %d to container %d: %w", key, ctid, targetCTID, err)
+	}
+	if upid == "" {
+		return "", fmt.Errorf("moving volume %s of container %d to container %d: PVE returned no task ID", key, ctid, targetCTID)
+	}
+	return upid, nil
+}
+
+// MoveVolumeToCT is StartMoveVolumeToCT followed by waiting for the task. The
+// UPID is returned whenever the task was started, even if waiting fails.
+func (c *Client) MoveVolumeToCT(ctx context.Context, ctid int, key string, targetCTID int, targetKey, digest, targetDigest string) (string, error) {
+	upid, err := c.StartMoveVolumeToCT(ctx, ctid, key, targetCTID, targetKey, digest, targetDigest)
+	if err != nil {
+		return "", err
+	}
+	if err := c.WaitForTask(ctx, upid, defaultTaskTimeout); err != nil {
+		return upid, fmt.Errorf("moving volume %s of container %d to container %d: %w", key, ctid, targetCTID, err)
+	}
+	return upid, nil
 }
