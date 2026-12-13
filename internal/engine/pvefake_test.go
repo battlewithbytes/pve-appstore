@@ -38,11 +38,17 @@ type pveFake struct {
 	volumes  map[string]bool   // existing volume IDs
 	guids    map[string]string // volume ID -> guid
 	nextGUID int
-	// moveErr, if set, is called before each move; a non-nil error fails the
-	// move before anything changes, as a PVE precondition check would.
-	moveErr  func(mv VolumeMove) error
-	calls    []string
-	failExec bool // provisioning commands fail
+	// moveFault, if set, picks a fault point (move* constants) for each move.
+	moveFault func(mv VolumeMove) string
+	tasks     map[string]*fakeTask
+	nextTask  int
+	ha        map[int]bool // HA-managed CTs
+	haErr     error        // IsHAManaged fails
+	snapshots map[int][]string
+	// snapshotVolumes lists volumes a CT's snapshots reference.
+	snapshotVolumes map[int][]string
+	calls           []string
+	failExec        bool // provisioning commands fail
 
 	// blockStorage, if set, makes GetStorageInfo wait until it is closed
 	// (lets a test cancel a job during preflight).
@@ -60,7 +66,8 @@ type fakeCT struct {
 var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
 
 func newPVEFake() *pveFake {
-	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}, guids: map[string]string{}, nextGUID: 1000}
+	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}, guids: map[string]string{}, nextGUID: 1000,
+		tasks: map[string]*fakeTask{}, ha: map[int]bool{}, snapshots: map[int][]string{}, snapshotVolumes: map[int][]string{}}
 }
 
 func (f *pveFake) record(format string, args ...interface{}) {
@@ -396,61 +403,211 @@ func (c *fakeCT) digest() string {
 	return hex.EncodeToString(sum[:])
 }
 
-// MoveVolume models move_volume with target-vmid (PVE::API2::LXC
-// move_volume, $load_and_check_reassign_configs and $volume_reassignfn).
-func (f *pveFake) MoveVolume(ctx context.Context, mv VolumeMove) (string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.record("move %d %s -> %d %s", mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey)
-	if f.moveErr != nil {
-		if err := f.moveErr(mv); err != nil {
-			return "", err
-		}
-	}
+// Fault points inside a fake move_volume, in PVE's order: the precondition
+// checks, the backend rename, the source config write, the target config
+// write. moveFault picks one per move.
+const (
+	moveOK              = ""
+	moveRefused         = "refused"           // POST fails; nothing changes
+	moveLostResponse    = "lost-response"     // task runs to completion, POST reports an error
+	moveFailRename      = "fail-rename"       // task fails before the rename
+	moveFailAfterRename = "fail-after-rename" // renamed; neither config updated
+	moveFailAfterSource = "fail-after-source" // renamed; source entry removed; target not written
+	moveFailAfterTarget = "fail-after-target" // fully moved, task still reports failure
+	moveKeepRunning     = "keep-running"      // task stays running until finishTasks
+)
+
+type fakeTask struct {
+	running bool
+	exit    string
+	finish  func() // completes a keep-running task; called with f.mu held
+}
+
+var fakeMountKeyRe = regexp.MustCompile(`^mp[0-9]+$`)
+
+// moveChecks are move_volume's precondition checks
+// ($load_and_check_reassign_configs). Callers hold f.mu.
+func (f *pveFake) moveChecks(mv VolumeMove) (vol, opts string, err error) {
 	src, dst := f.cts[mv.FromCTID], f.cts[mv.ToCTID]
 	switch {
+	case !fakeMountKeyRe.MatchString(mv.FromKey) || !fakeMountKeyRe.MatchString(mv.ToKey):
+		return "", "", fmt.Errorf("only mpN keys can be moved: %q -> %q", mv.FromKey, mv.ToKey)
+	case mv.FromCTID == mv.ToCTID:
+		return "", "", fmt.Errorf("target is the same container")
 	case src == nil:
-		return "", gone(mv.FromCTID)
+		return "", "", gone(mv.FromCTID)
 	case dst == nil:
-		return "", gone(mv.ToCTID)
-	case mv.FromKey == "rootfs" || mv.ToKey == "rootfs":
-		return "", fmt.Errorf("Cannot move to/from 'rootfs'")
+		return "", "", gone(mv.ToCTID)
+	case src.config["lock"] != "" || dst.config["lock"] != "":
+		return "", "", fmt.Errorf("CT is locked")
+	case src.config["template"] != "" || dst.config["template"] != "":
+		return "", "", fmt.Errorf("Can't move volumes from or to template CT")
 	case mv.FromDigest != "" && mv.FromDigest != src.digest():
-		return "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.FromCTID)
+		return "", "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.FromCTID)
 	case mv.ToDigest != "" && mv.ToDigest != dst.digest():
-		return "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.ToCTID)
+		return "", "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.ToCTID)
 	}
 	entry, ok := src.config[mv.FromKey]
 	if !ok {
-		return "", fmt.Errorf("volume '%s' for container '%d' does not exist", mv.FromKey, mv.FromCTID)
+		return "", "", fmt.Errorf("volume '%s' for container '%d' does not exist", mv.FromKey, mv.FromCTID)
 	}
 	if _, taken := dst.config[mv.ToKey]; taken {
-		return "", fmt.Errorf("Target volume key '%s' is already in use for container '%d'", mv.ToKey, mv.ToCTID)
+		return "", "", fmt.Errorf("Target volume key '%s' is already in use for container '%d'", mv.ToKey, mv.ToCTID)
 	}
-	vol, opts, _ := strings.Cut(entry, ",")
+	vol, opts, _ = strings.Cut(entry, ",")
 	if strings.HasPrefix(vol, "/") {
-		return "", fmt.Errorf("Cannot move a bindmount or device mount to another container")
+		return "", "", fmt.Errorf("Cannot move a bindmount or device mount to another container")
+	}
+	for _, snapVol := range f.snapshotVolumes[mv.FromCTID] {
+		if snapVol == vol {
+			return "", "", fmt.Errorf("Cannot move volume used by a snapshot to another container")
+		}
 	}
 	if src.running {
-		return "", fmt.Errorf("Cannot move in-use volume while the source CT is running - detach or shutdown first")
+		return "", "", fmt.Errorf("Cannot move in-use volume while the source CT is running - detach or shutdown first")
 	}
-	storage, _, _ := strings.Cut(vol, ":")
-	n := 0
-	var newVol string
-	for {
-		newVol = fmt.Sprintf("%s:subvol-%d-disk-%d", storage, mv.ToCTID, n)
-		if !f.volumes[newVol] {
-			break
+	return vol, opts, nil
+}
+
+// StartMoveVolume models move_volume with target-vmid (PVE::API2::LXC
+// move_volume): the checks run before the task starts; the task renames the
+// volume for the target, removes the source entry, then writes the target
+// entry (to pending if the target is running).
+func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("move %d %s -> %d %s", mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey)
+	fault := moveOK
+	if f.moveFault != nil {
+		fault = f.moveFault(mv)
+	}
+	if fault == moveRefused {
+		return "", fmt.Errorf("move refused (injected)")
+	}
+	vol, opts, err := f.moveChecks(mv)
+	if err != nil {
+		return "", err
+	}
+	f.nextTask++
+	upid := fmt.Sprintf("UPID:zeus:%08X:move:%d-%s>%d-%s", f.nextTask, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey)
+	task := &fakeTask{}
+	f.tasks[upid] = task
+	run := func() {
+		if fault == moveFailRename {
+			task.exit = "rename failed (injected)"
+			return
 		}
-		n++
+		storage, _, _ := strings.Cut(vol, ":")
+		var newVol string
+		for n := 0; ; n++ {
+			newVol = fmt.Sprintf("%s:subvol-%d-disk-%d", storage, mv.ToCTID, n)
+			if !f.volumes[newVol] {
+				break
+			}
+		}
+		f.volumes[newVol] = true
+		f.guids[newVol] = f.guids[vol]
+		delete(f.volumes, vol)
+		delete(f.guids, vol)
+		if fault == moveFailAfterRename {
+			task.exit = "failed after rename (injected)"
+			return
+		}
+		delete(f.cts[mv.FromCTID].config, mv.FromKey)
+		if fault == moveFailAfterSource {
+			task.exit = "failed after source config write (injected)"
+			return
+		}
+		if dst := f.cts[mv.ToCTID]; dst.running {
+			dst.pending[mv.ToKey] = newVol + "," + opts
+		} else {
+			dst.config[mv.ToKey] = newVol + "," + opts
+		}
+		if fault == moveFailAfterTarget {
+			task.exit = "failed after target config write (injected)"
+			return
+		}
+		task.exit = "OK"
 	}
-	f.volumes[newVol] = true
-	f.guids[newVol] = f.guids[vol]
-	delete(f.volumes, vol)
-	delete(f.guids, vol)
-	delete(src.config, mv.FromKey)
-	dst.config[mv.ToKey] = newVol + "," + opts
-	return fmt.Sprintf("UPID:zeus:move:%d-%s>%d-%s", mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey), nil
+	if fault == moveKeepRunning {
+		task.running = true
+		task.finish = func() { task.running = false; run() }
+		return upid, nil
+	}
+	run()
+	if fault == moveLostResponse {
+		return "", fmt.Errorf("connection reset (injected)")
+	}
+	return upid, nil
+}
+
+// finishTasks completes every task left running by moveKeepRunning.
+func (f *pveFake) finishTasks() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, t := range f.tasks {
+		if t.running && t.finish != nil {
+			t.finish()
+		}
+	}
+}
+
+func (f *pveFake) TaskStatus(ctx context.Context, upid string) (*TaskState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t := f.tasks[upid]
+	if t == nil {
+		return nil, fmt.Errorf("no such task %s", upid)
+	}
+	return &TaskState{Running: t.running, ExitStatus: t.exit}, nil
+}
+
+// WaitTask returns at once: a keep-running task reports that it is still
+// running, as a real wait would time out or be cancelled.
+func (f *pveFake) WaitTask(ctx context.Context, upid string) error {
+	st, err := f.TaskStatus(ctx, upid)
+	if err != nil {
+		return err
+	}
+	if st.Running {
+		return fmt.Errorf("task %s still running", upid)
+	}
+	if !st.Succeeded() {
+		return fmt.Errorf("task %s failed: %s", upid, st.ExitStatus)
+	}
+	return nil
+}
+
+func (f *pveFake) FindVolumesByGUID(ctx context.Context, storage, guid string) ([]VolumeIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []VolumeIdentity
+	for vol, g := range f.guids {
+		st, name, _ := strings.Cut(vol, ":")
+		if g == guid && st == storage {
+			out = append(out, VolumeIdentity{VolumeID: vol, Storage: st, Dataset: st + "/" + name, GUID: g})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].VolumeID < out[j].VolumeID })
+	return out, nil
+}
+
+func (f *pveFake) IsHAManaged(ctx context.Context, ctid int) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.haErr != nil {
+		return false, f.haErr
+	}
+	return f.ha[ctid], nil
+}
+
+func (f *pveFake) ListSnapshots(ctx context.Context, ctid int) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cts[ctid] == nil {
+		return nil, gone(ctid)
+	}
+	return append([]string(nil), f.snapshots[ctid]...), nil
 }
 
 func (f *pveFake) VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error) {

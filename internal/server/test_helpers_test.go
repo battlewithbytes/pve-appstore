@@ -60,8 +60,23 @@ func (m *mockCM) GetConfigCurrent(ctx context.Context, ctid int) (map[string]int
 func (m *mockCM) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
 	return nil
 }
-func (m *mockCM) MoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
+func (m *mockCM) StartMoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
 	return "", fmt.Errorf("not supported in this mock")
+}
+func (m *mockCM) WaitTask(ctx context.Context, upid string) error {
+	return fmt.Errorf("not supported in this mock")
+}
+func (m *mockCM) TaskStatus(ctx context.Context, upid string) (*engine.TaskState, error) {
+	return nil, fmt.Errorf("not supported in this mock")
+}
+func (m *mockCM) FindVolumesByGUID(ctx context.Context, storage, guid string) ([]engine.VolumeIdentity, error) {
+	return nil, engine.ErrNoVolumeIdentity
+}
+func (m *mockCM) IsHAManaged(ctx context.Context, ctid int) (bool, error) {
+	return false, fmt.Errorf("not supported in this mock")
+}
+func (m *mockCM) ListSnapshots(ctx context.Context, ctid int) ([]string, error) {
+	return nil, fmt.Errorf("not supported in this mock")
 }
 func (m *mockCM) VolumeIdentity(ctx context.Context, volumeID string) (*engine.VolumeIdentity, error) {
 	return nil, engine.ErrNoVolumeIdentity

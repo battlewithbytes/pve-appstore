@@ -17,8 +17,9 @@ import (
 // delegate to the pct package since they have no REST API equivalent.
 type Manager struct {
 	client *Client
-	// zfsGUID reads a dataset's guid; replaced in tests.
+	// zfsGUID and zfsList read ZFS; replaced in tests.
 	zfsGUID func(ctx context.Context, dataset string) (string, error)
+	zfsList func(ctx context.Context, pool string) (string, error)
 }
 
 // compile-time check that Manager implements engine.ContainerManager
@@ -26,7 +27,7 @@ var _ engine.ContainerManager = (*Manager)(nil)
 
 // NewManager creates a new Manager wrapping the given Client.
 func NewManager(client *Client) *Manager {
-	return &Manager{client: client, zfsGUID: readZFSGUID}
+	return &Manager{client: client, zfsGUID: readZFSGUID, zfsList: readZFSList}
 }
 
 func (m *Manager) AllocateCTID(ctx context.Context) (int, error) {
@@ -336,10 +337,6 @@ func (m *Manager) ListPCIDevices(ctx context.Context) ([]engine.PCIDevice, error
 	return result, nil
 }
 
-func (m *Manager) MoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
-	return m.client.MoveVolumeToCT(ctx, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey, mv.FromDigest, mv.ToDigest)
-}
-
 // zfsSubvolRe matches the volume names PVE gives container volumes on a
 // zfspool storage. Anything else is refused rather than passed to zfs.
 var zfsSubvolRe = regexp.MustCompile(`^subvol-[0-9]+-disk-[0-9]+$`)
@@ -355,27 +352,14 @@ func (m *Manager) VolumeIdentity(ctx context.Context, volumeID string) (*engine.
 	if !ok || storage == "" {
 		return nil, fmt.Errorf("volume %q: not a storage:volume ID", volumeID)
 	}
-	storages, err := m.client.ListStorages(ctx)
+	pool, err := m.zfsPool(ctx, storage)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("volume %q: %w", volumeID, err)
 	}
-	var si *StorageInfo
-	for i := range storages {
-		if storages[i].ID == storage {
-			si = &storages[i]
-			break
-		}
+	if !zfsSubvolRe.MatchString(volname) {
+		return nil, fmt.Errorf("volume %q: unexpected ZFS volume name", volumeID)
 	}
-	if si == nil {
-		return nil, fmt.Errorf("volume %q: storage %q not found", volumeID, storage)
-	}
-	if si.Type != "zfspool" {
-		return nil, fmt.Errorf("volume %q on %s storage %q: %w", volumeID, si.Type, storage, engine.ErrNoVolumeIdentity)
-	}
-	if !zfsSubvolRe.MatchString(volname) || !zfsPoolRe.MatchString(si.Pool) {
-		return nil, fmt.Errorf("volume %q (pool %q): unexpected ZFS volume name", volumeID, si.Pool)
-	}
-	dataset := si.Pool + "/" + volname
+	dataset := pool + "/" + volname
 	guid, err := m.zfsGUID(ctx, dataset)
 	if err != nil {
 		return nil, fmt.Errorf("volume %q: reading ZFS guid of %s: %w", volumeID, dataset, err)
@@ -402,4 +386,96 @@ func readZFSGUID(ctx context.Context, dataset string) (string, error) {
 		return "", fmt.Errorf("unexpected guid %q", guid)
 	}
 	return guid, nil
+}
+
+func (m *Manager) StartMoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
+	return m.client.StartMoveVolumeToCT(ctx, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey, mv.FromDigest, mv.ToDigest)
+}
+
+func (m *Manager) WaitTask(ctx context.Context, upid string) error {
+	return m.client.WaitForTask(ctx, upid, defaultTaskTimeout)
+}
+
+func (m *Manager) TaskStatus(ctx context.Context, upid string) (*engine.TaskState, error) {
+	running, exit, err := m.client.TaskStatus(ctx, upid)
+	if err != nil {
+		return nil, err
+	}
+	return &engine.TaskState{Running: running, ExitStatus: exit}, nil
+}
+
+func (m *Manager) IsHAManaged(ctx context.Context, ctid int) (bool, error) {
+	return m.client.IsHAManaged(ctx, ctid)
+}
+
+func (m *Manager) ListSnapshots(ctx context.Context, ctid int) ([]string, error) {
+	return m.client.ListSnapshots(ctx, ctid)
+}
+
+// zfsPool returns the pool setting of a zfspool storage.
+func (m *Manager) zfsPool(ctx context.Context, storage string) (string, error) {
+	storages, err := m.client.ListStorages(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, si := range storages {
+		if si.ID != storage {
+			continue
+		}
+		if si.Type != "zfspool" {
+			return "", fmt.Errorf("%s storage %q: %w", si.Type, storage, engine.ErrNoVolumeIdentity)
+		}
+		if !zfsPoolRe.MatchString(si.Pool) {
+			return "", fmt.Errorf("storage %q: unexpected pool %q", storage, si.Pool)
+		}
+		return si.Pool, nil
+	}
+	return "", fmt.Errorf("storage %q not found", storage)
+}
+
+// FindVolumesByGUID lists the container volumes directly under a zfspool
+// storage's pool whose guid is guid. It finds a volume whose new name was
+// never recorded, e.g. after PVE renamed it during a move and then failed.
+// It only reads. Callers must treat anything but exactly one match as
+// ambiguous.
+func (m *Manager) FindVolumesByGUID(ctx context.Context, storage, guid string) ([]engine.VolumeIdentity, error) {
+	if !zfsGUIDRe.MatchString(guid) {
+		return nil, fmt.Errorf("invalid guid %q", guid)
+	}
+	pool, err := m.zfsPool(ctx, storage)
+	if err != nil {
+		return nil, err
+	}
+	out, err := m.zfsList(ctx, pool)
+	if err != nil {
+		return nil, fmt.Errorf("listing datasets of %s: %w", pool, err)
+	}
+	datasets, err := parseZFSList(out)
+	if err != nil {
+		return nil, fmt.Errorf("listing datasets of %s: %w", pool, err)
+	}
+	var found []engine.VolumeIdentity
+	for _, d := range datasets {
+		if d.GUID != guid {
+			continue
+		}
+		volname, ok := strings.CutPrefix(d.Name, pool+"/")
+		if !ok || !zfsSubvolRe.MatchString(volname) {
+			return nil, fmt.Errorf("guid %s belongs to %s, which is not a container volume of storage %q", guid, d.Name, storage)
+		}
+		found = append(found, engine.VolumeIdentity{VolumeID: storage + ":" + volname, Storage: storage, Dataset: d.Name, GUID: guid})
+	}
+	return found, nil
+}
+
+// readZFSList lists a pool's filesystems one level deep with their guids.
+func readZFSList(ctx context.Context, pool string) (string, error) {
+	out, err := exec.CommandContext(ctx, "zfs", "list", "-H", "-p", "-o", "name,guid", "-t", "filesystem", "-d", "1", pool).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return "", err
+	}
+	return string(out), nil
 }

@@ -83,13 +83,29 @@ type ContainerManager interface {
 	GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error)
 	UpdateConfig(ctx context.Context, ctid int, params url.Values) error
 	DetachMountPoints(ctx context.Context, ctid int, indexes []int) error
-	// MoveVolume reassigns a mount point volume from one stopped container to
-	// another on the same node (PVE move_volume with target-vmid). It returns
-	// the PVE task ID whenever the task was started, even if it then failed.
-	MoveVolume(ctx context.Context, mv VolumeMove) (upid string, err error)
+	// StartMoveVolume submits a reassignment of a mount point volume from one
+	// container to another on the same node (PVE move_volume with
+	// target-vmid) and returns its task ID without waiting. PVE renames the
+	// volume, writes the source config and writes the target config as
+	// separate steps, so a failed task does not mean nothing moved, and an
+	// error without a task ID does not prove the task was not accepted.
+	StartMoveVolume(ctx context.Context, mv VolumeMove) (upid string, err error)
+	// WaitTask waits for a PVE task to finish and fails if it did not end OK.
+	WaitTask(ctx context.Context, upid string) error
+	// TaskStatus reads a PVE task's state. An error means unknown.
+	TaskStatus(ctx context.Context, upid string) (*TaskState, error)
 	// VolumeIdentity returns the backend identity of a container volume. Only
 	// ZFS volumes are supported; others return ErrNoVolumeIdentity.
 	VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error)
+	// FindVolumesByGUID lists a storage's container volumes with this guid,
+	// to find a volume whose current name was never recorded. Anything but
+	// one match is ambiguous.
+	FindVolumesByGUID(ctx context.Context, storage, guid string) ([]VolumeIdentity, error)
+	// IsHAManaged reports whether a container is an HA resource. On error the
+	// answer is unknown and must be treated as managed.
+	IsHAManaged(ctx context.Context, ctid int) (bool, error)
+	// ListSnapshots returns a container's snapshot names.
+	ListSnapshots(ctx context.Context, ctid int) ([]string, error)
 	GetStorageInfo(ctx context.Context, storageID string) (*StorageInfo, error)
 	ListStorages(ctx context.Context) ([]StorageInfo, error)
 	ListBridges(ctx context.Context) ([]BridgeInfo, error)
@@ -111,6 +127,15 @@ type VolumeMove struct {
 	FromDigest string
 	ToDigest   string
 }
+
+// TaskState is a PVE task's state as last read.
+type TaskState struct {
+	Running    bool
+	ExitStatus string // set once stopped; "OK" on success
+}
+
+// Succeeded reports whether the task finished OK.
+func (t TaskState) Succeeded() bool { return !t.Running && t.ExitStatus == "OK" }
 
 // VolumeIdentity identifies a volume independently of its name, which PVE
 // changes when it reassigns the volume to another container.
