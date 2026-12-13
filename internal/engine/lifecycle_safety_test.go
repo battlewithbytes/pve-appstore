@@ -83,6 +83,10 @@ func waitJob(t *testing.T, e *Engine, id string) *Job {
 				n := len(e.ops)
 				e.opMu.Unlock()
 				if n == 0 {
+					// Re-read: the job may have changed until its work ended.
+					if fresh, err := e.store.GetJob(id); err == nil {
+						return fresh
+					}
 					return j
 				}
 				time.Sleep(5 * time.Millisecond)
@@ -166,34 +170,6 @@ func TestPVEFakeDetachThenDestroyFreesVolume(t *testing.T) {
 	}
 	if f.volumeExists(vol) {
 		t.Fatalf("PVE frees owned unused volumes on destroy; fake kept %s", vol)
-	}
-}
-
-func TestUpdateRefusesManagedVolumesBeforeTouchingAnything(t *testing.T) {
-	dir := t.TempDir()
-	f := newPVEFake()
-	f.addCT(108, true, map[string]string{
-		"mp0": "fast-pool:subvol-108-disk-1,mp=/etc/gitlab",
-		"mp1": "fast-pool:subvol-108-disk-2,mp=/var/opt/gitlab",
-	})
-	e := newSafetyEngine(t, dir, f)
-	seedInstall(t, e, gitlabInstall(108))
-
-	_, err := e.Update("inst-gitlab", ReinstallRequest{AcknowledgeDataLoss: true})
-	asRefused(t, err)
-	if !strings.Contains(err.Error(), "config, data") {
-		t.Errorf("error should name the volumes: %v", err)
-	}
-	if calls := f.called(""); len(calls) != 0 {
-		t.Fatalf("refused update touched Proxmox: %v", calls)
-	}
-	if jobs, _ := e.store.ListJobs(); len(jobs) != 0 {
-		t.Fatalf("refused update created %d job(s)", len(jobs))
-	}
-	if _, err := e.EditInstall("inst-gitlab", EditRequest{AcknowledgeDataLoss: true}); err == nil {
-		t.Fatal("edit of an install with managed volumes must be refused")
-	} else {
-		asRefused(t, err)
 	}
 }
 
@@ -308,35 +284,6 @@ func TestRebuildRefusesWhenLiveConfigHasUnrecordedVolume(t *testing.T) {
 	got, _ := reopen(t, dir).GetInstall("inst-hello")
 	if got.CTID != 150 || got.Status != "running" {
 		t.Fatalf("install changed: %+v", got)
-	}
-}
-
-func TestRebuildFailureAfterDestroyMarksErrorAndCleansOnlyOwnedCT(t *testing.T) {
-	dir := t.TempDir()
-	f := newPVEFake()
-	f.failExec = true // provisioning fails
-	f.addCT(150, true, nil)
-	f.addCT(151, true, nil) // unrelated container that must survive
-	e := newSafetyEngine(t, dir, f)
-	seedInstall(t, e, helloInstall(150))
-
-	snap, err := e.Update("inst-hello", ReinstallRequest{AcknowledgeDataLoss: true})
-	if err != nil {
-		t.Fatalf("Update: %v", err)
-	}
-	job := waitJob(t, e, snap.ID)
-	if job.State != StateFailed {
-		t.Fatalf("job state %s, want failed", job.State)
-	}
-	if job.CreatedCTID <= 0 || f.exists(job.CreatedCTID) {
-		t.Fatalf("replacement CT %d should have been created and cleaned up", job.CreatedCTID)
-	}
-	if !f.exists(151) {
-		t.Fatal("unrelated CT destroyed")
-	}
-	got, _ := reopen(t, dir).GetInstall("inst-hello")
-	if got.Status != "error" || got.CTID != 0 {
-		t.Fatalf("install = %s/CT %d, want error/0", got.Status, got.CTID)
 	}
 }
 

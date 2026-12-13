@@ -2,6 +2,7 @@ package proxmox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os/exec"
@@ -389,7 +390,29 @@ func readZFSGUID(ctx context.Context, dataset string) (string, error) {
 }
 
 func (m *Manager) StartMoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
-	return m.client.StartMoveVolumeToCT(ctx, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey, mv.FromDigest, mv.ToDigest)
+	upid, err := m.client.StartMoveVolumeToCT(ctx, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey, mv.FromDigest, mv.ToDigest)
+	if err != nil && refusedBeforeTask(err) {
+		return "", fmt.Errorf("%w: %w", engine.ErrTaskNotStarted, err)
+	}
+	return upid, err
+}
+
+// refusedBeforeTask reports whether err is PVE's own answer to a request
+// that starts a task, given before the task was forked: a parameter error
+// (400), a permission error (403) or a failed check (500, which is how
+// PVE's checks die). Anything else, such as a transport error or a proxy
+// error (e.g. 502, 595, 596), could hide a started task, so it does not
+// count.
+func refusedBeforeTask(err error) bool {
+	var pErr *ProxmoxError
+	if !errors.As(err, &pErr) {
+		return false
+	}
+	switch pErr.StatusCode {
+	case 400, 403, 500:
+		return true
+	}
+	return false
 }
 
 func (m *Manager) WaitTask(ctx context.Context, upid string) error {

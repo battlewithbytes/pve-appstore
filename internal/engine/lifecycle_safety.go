@@ -188,6 +188,12 @@ func (e *Engine) retireContainer(jobCtx context.Context, ctid int, ictx *install
 // confirmed, is reported and left alone.
 func (e *Engine) destroyOwnedCT(ictx *installContext) {
 	ct := ictx.job.CreatedCTID
+	if ictx.keepCreated != "" {
+		if ct > 0 {
+			ictx.warn("Not destroying CT %d: %s", ct, ictx.keepCreated)
+		}
+		return
+	}
 	if ct <= 0 {
 		if ictx.job.CTID > 0 {
 			ictx.warn("Not destroying CT %d: this job never confirmed creating it. Check it by hand if it exists.", ictx.job.CTID)
@@ -215,8 +221,19 @@ func (ictx *installContext) recordCreated(ctid int) error {
 	return nil
 }
 
-// finish moves a job to a terminal state and persists it.
+// finish moves a job to a terminal state and persists it. While holdFinish
+// is set (a build-beside rebuild that still has to roll back or stop for a
+// human) it only records the outcome; finishHeld then makes it terminal.
 func (ictx *installContext) finish(state, errMsg string) {
+	if ictx.holdFinish {
+		ictx.heldState = state
+		ictx.job.Error = errMsg
+		ictx.job.UpdatedAt = time.Now()
+		if err := ictx.engine.store.UpdateJob(ictx.job); err != nil {
+			fmt.Printf("  engine:  error: saving job %s: %v\n", ictx.job.ID, err)
+		}
+		return
+	}
 	ictx.job.State = state
 	ictx.job.Error = errMsg
 	now := time.Now()
@@ -286,9 +303,6 @@ func (e *Engine) runPipeline(ictx *installContext, steps []pipelineStep) bool {
 // preflightSteps are the install steps with no side effects on Proxmox. Rebuilds
 // run them before touching the old container.
 var preflightSteps = installSteps[:3]
-
-// createSteps are the remaining steps, from CTID allocation on.
-var createSteps = installSteps[3:]
 
 // mergeDevices returns saved followed by any added device whose path is not
 // already present, so a rebuild keeps user-configured devices.

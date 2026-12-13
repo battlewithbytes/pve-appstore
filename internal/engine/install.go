@@ -68,6 +68,18 @@ type installContext struct {
 	manifest   *catalog.AppManifest
 	hwAddr     string // MAC address to preserve across recreates
 	ctidLocked bool   // true when ctidMu is held between allocate→create
+	// buildBeside: create the container stopped, with onboot=0, without the
+	// managed volumes (they are moved in) and without re-owning bind mounts
+	// (that happens after the write boundary). See build_beside.go.
+	buildBeside bool
+	journal     *rebuildJournal
+	// keepCreated, when set, says why the container this job created must
+	// not be destroyed by failure or cancel cleanup.
+	keepCreated string
+	// holdFinish defers the job's terminal state (see finish); heldState is
+	// the state a failure or cancel asked for meanwhile.
+	holdFinish bool
+	heldState  string
 }
 
 func (ctx *installContext) log(level, msg string, args ...interface{}) {
@@ -446,7 +458,7 @@ func stepCreateContainer(ctx *installContext) error {
 		Unprivileged: ctx.job.Unprivileged,
 		Pool:         ctx.job.Pool,
 		Features:     ctx.manifest.LXC.Defaults.Features,
-		OnBoot:       ctx.job.OnBoot,
+		OnBoot:       ctx.job.OnBoot && !ctx.buildBeside,
 		Tags:         buildTags("appstore;managed", ctx.job.ExtraTags),
 	}
 
@@ -472,7 +484,7 @@ func stepCreateContainer(ctx *installContext) error {
 		}
 		if mp.Type == "bind" {
 			bindMounts = append(bindMounts, opt)
-		} else {
+		} else if !ctx.buildBeside {
 			opts.MountPoints = append(opts.MountPoints, opt)
 		}
 	}
@@ -509,7 +521,7 @@ func stepCreateContainer(ctx *installContext) error {
 	// container's mapped root UID (100000:100000) so the container's root
 	// can write to them. Without this, chown operations inside the container
 	// fail with EPERM because the host directories are owned by real UID 0.
-	if ctx.job.Unprivileged && len(bindMounts) > 0 {
+	if ctx.job.Unprivileged && len(bindMounts) > 0 && !ctx.buildBeside {
 		if err := chownBindMountsForUnprivileged(bindMounts, ctx.info, ctx.warn); err != nil {
 			return err
 		}

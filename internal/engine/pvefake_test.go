@@ -47,6 +47,7 @@ type pveFake struct {
 	snapshots map[int][]string
 	// snapshotVolumes lists volumes a CT's snapshots reference.
 	snapshotVolumes map[int][]string
+	noIdentity      map[string]bool // storages without volume identity
 	calls           []string
 	failExec        bool // provisioning commands fail
 
@@ -67,7 +68,7 @@ var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
 
 func newPVEFake() *pveFake {
 	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}, guids: map[string]string{}, nextGUID: 1000,
-		tasks: map[string]*fakeTask{}, ha: map[int]bool{}, snapshots: map[int][]string{}, snapshotVolumes: map[int][]string{}}
+		tasks: map[string]*fakeTask{}, ha: map[int]bool{}, snapshots: map[int][]string{}, snapshotVolumes: map[int][]string{}, noIdentity: map[string]bool{}}
 }
 
 func (f *pveFake) record(format string, args ...interface{}) {
@@ -299,7 +300,27 @@ func (f *pveFake) GetConfigCurrent(ctx context.Context, ctid int) (map[string]in
 	return out, nil
 }
 
-func (f *pveFake) UpdateConfig(ctx context.Context, ctid int, params url.Values) error { return nil }
+// UpdateConfig applies plain key=value settings and "delete" to the applied
+// config (enough for onboot and similar options).
+func (f *pveFake) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("set %d %s", ctid, params.Encode())
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	for k, vals := range params {
+		if k == "delete" {
+			for _, d := range strings.Split(vals[0], ",") {
+				delete(c.config, d)
+			}
+			continue
+		}
+		c.config[k] = vals[0]
+	}
+	return nil
+}
 
 // DetachMountPoints models update_pct_config: on a stopped CT mpN becomes
 // unusedN; on a running CT the delete stays pending and mpN remains.
@@ -484,10 +505,10 @@ func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, e
 		fault = f.moveFault(mv)
 	}
 	if fault == moveRefused {
-		return "", fmt.Errorf("move refused (injected)")
+		return "", fmt.Errorf("%w: move refused (injected)", ErrTaskNotStarted)
 	}
 	if _, _, err := f.moveChecks(mv); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %v", ErrTaskNotStarted, err)
 	}
 	f.nextTask++
 	upid := fmt.Sprintf("UPID:zeus:%08X:move:%d-%s>%d-%s", f.nextTask, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey)
@@ -619,6 +640,10 @@ func (f *pveFake) ListSnapshots(ctx context.Context, ctid int) ([]string, error)
 func (f *pveFake) VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	storage0, _, _ := strings.Cut(volumeID, ":")
+	if f.noIdentity[storage0] {
+		return nil, fmt.Errorf("volume %q: %w", volumeID, ErrNoVolumeIdentity)
+	}
 	guid, ok := f.guids[volumeID]
 	if !ok {
 		return nil, fmt.Errorf("volume %q: dataset does not exist", volumeID)

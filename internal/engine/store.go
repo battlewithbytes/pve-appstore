@@ -133,6 +133,21 @@ func (s *Store) migrate() error {
 		return err
 	}
 
+	// Build-beside rebuild journal: one row per rebuild job, written before
+	// every step that changes Proxmox state (see build_beside.go).
+	_, err = s.db.Exec(`
+		CREATE TABLE IF NOT EXISTS rebuild_journal (
+			job_id     TEXT PRIMARY KEY,
+			install_id TEXT NOT NULL,
+			phase      TEXT NOT NULL,
+			data_json  TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)
+	`)
+	if err != nil {
+		return err
+	}
+
 	// Idempotent migrations for enriched install fields
 	alterStmts := []string{
 		"ALTER TABLE installs ADD COLUMN app_version TEXT NOT NULL DEFAULT ''",
@@ -879,4 +894,86 @@ func scanStackRows(rows *sql.Rows) (*Stack, error) {
 		stack.CreatedAt = t
 	}
 	return &stack, nil
+}
+
+// PutRebuildJournal inserts or replaces a rebuild's journal row.
+func (s *Store) PutRebuildJournal(j *rebuildJournal) error {
+	return putRebuildJournal(s.db, j)
+}
+
+func putRebuildJournal(db execer, j *rebuildJournal) error {
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO rebuild_journal (job_id, install_id, phase, data_json, updated_at) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(job_id) DO UPDATE SET install_id=excluded.install_id, phase=excluded.phase, data_json=excluded.data_json, updated_at=excluded.updated_at`,
+		j.JobID, j.InstallID, j.Phase, string(data), time.Now().Format(time.RFC3339))
+	return err
+}
+
+// GetRebuildJournal returns a job's journal, or nil if it has none.
+func (s *Store) GetRebuildJournal(jobID string) (*rebuildJournal, error) {
+	var data string
+	err := s.db.QueryRow(`SELECT data_json FROM rebuild_journal WHERE job_id=?`, jobID).Scan(&data)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var j rebuildJournal
+	if err := json.Unmarshal([]byte(data), &j); err != nil {
+		return nil, fmt.Errorf("reading rebuild journal of job %s: %w", jobID, err)
+	}
+	return &j, nil
+}
+
+// OpenRebuildJournals returns every journal not yet done, oldest first.
+// A row that cannot be read is an error: recovery must not skip it.
+func (s *Store) OpenRebuildJournals() ([]*rebuildJournal, error) {
+	rows, err := s.db.Query(`SELECT job_id, data_json FROM rebuild_journal WHERE phase != ? ORDER BY updated_at`, bbPhaseDone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*rebuildJournal
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, err
+		}
+		var j rebuildJournal
+		if err := json.Unmarshal([]byte(data), &j); err != nil {
+			return nil, fmt.Errorf("reading rebuild journal of job %s: %w", id, err)
+		}
+		out = append(out, &j)
+	}
+	return out, rows.Err()
+}
+
+// CommitBuildBeside records a successful build-beside rebuild in one
+// transaction: the completed job, the install now pointing at the
+// replacement, and the journal moving to retire_pending.
+func (s *Store) CommitBuildBeside(job *Job, inst *Install, j *rebuildJournal) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	if err := updateJob(tx, job); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving job: %w", err)
+	}
+	if err := updateInstall(tx, inst); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving install: %w", err)
+	}
+	if err := putRebuildJournal(tx, j); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("saving rebuild journal: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
 }

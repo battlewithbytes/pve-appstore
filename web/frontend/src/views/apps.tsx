@@ -336,7 +336,7 @@ function AppDetailContent({ id, autoTestInstall, requireAuth, devMode }: { id: s
                 {vol.description && <div className="text-xs text-text-secondary mt-0.5">{vol.description}</div>}
               </div>
             ))}
-            <p className="text-xs text-text-muted mt-2 italic">Managed volumes survive uninstall; bind mounts reference existing host paths.</p>
+            <p className="text-xs text-text-muted mt-2 italic">Managed volumes are kept across updates but deleted on uninstall; bind mounts reference existing host paths.</p>
           </InfoCard>
         )}
         {app.gpu.supported && app.gpu.supported.length > 0 && (
