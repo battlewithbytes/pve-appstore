@@ -2,9 +2,12 @@ package engine
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,14 +24,23 @@ import (
 //     stays pending and mpN remains;
 //   - destroying a CT frees every volume it owns that its config references,
 //     unused entries included (PVE::LXC::destroy_lxc_container), whatever
-//     destroy-unreferenced-disks says.
+//     destroy-unreferenced-disks says;
+//   - move_volume with target-vmid renames the volume for the target CT,
+//     moves the config entry and refuses a running source, a taken target key,
+//     a bind mount or a changed config digest. Each volume has a ZFS-like guid
+//     that survives the rename.
 //
 // Volumes are "storage:subvol-<owner>-disk-<n>"; owner is parsed from the name.
 type pveFake struct {
 	mu       sync.Mutex
 	nextID   int
 	cts      map[int]*fakeCT
-	volumes  map[string]bool // existing volume IDs
+	volumes  map[string]bool   // existing volume IDs
+	guids    map[string]string // volume ID -> guid
+	nextGUID int
+	// moveErr, if set, is called before each move; a non-nil error fails the
+	// move before anything changes, as a PVE precondition check would.
+	moveErr  func(mv VolumeMove) error
 	calls    []string
 	failExec bool // provisioning commands fail
 
@@ -48,7 +60,7 @@ type fakeCT struct {
 var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
 
 func newPVEFake() *pveFake {
-	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}}
+	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}, guids: map[string]string{}, nextGUID: 1000}
 }
 
 func (f *pveFake) record(format string, args ...interface{}) {
@@ -64,7 +76,7 @@ func (f *pveFake) addCT(ctid int, running bool, cfg map[string]string) {
 	for k, v := range cfg {
 		c.config[k] = v
 		if src := strings.SplitN(v, ",", 2)[0]; !strings.HasPrefix(src, "/") {
-			f.volumes[src] = true
+			f.addVolume(src)
 		}
 	}
 	f.cts[ctid] = c
@@ -124,7 +136,7 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 	}
 	c := &fakeCT{config: map[string]string{"rootfs": fmt.Sprintf("%s:subvol-%d-disk-0", opts.Storage, opts.CTID)},
 		pending: map[string]string{}, pendingDelete: map[string]bool{}}
-	f.volumes[c.config["rootfs"]] = true
+	f.addVolume(c.config["rootfs"])
 	for _, mp := range opts.MountPoints {
 		key := fmt.Sprintf("mp%d", mp.Index)
 		if mp.Type == "bind" {
@@ -134,7 +146,7 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 		vol := mp.VolumeID
 		if vol == "" {
 			vol = fmt.Sprintf("%s:subvol-%d-disk-%d", mp.Storage, opts.CTID, mp.Index+1)
-			f.volumes[vol] = true
+			f.addVolume(vol)
 		}
 		c.config[key] = vol + ",mp=" + mp.MountPath
 	}
@@ -191,6 +203,7 @@ func (f *pveFake) Destroy(ctx context.Context, ctid int, keepVolumes ...bool) er
 			if m := fakeVolRe.FindStringSubmatch(src); m != nil {
 				if owner, _ := strconv.Atoi(m[1]); owner == ctid {
 					delete(f.volumes, src)
+					delete(f.guids, src)
 				}
 			}
 		}
@@ -253,7 +266,7 @@ func (f *pveFake) GetConfig(ctx context.Context, ctid int) (map[string]interface
 		return nil, gone(ctid)
 	}
 	// Like PVE's default /config: pending values overlaid, pending deletes hidden.
-	out := make(map[string]interface{}, len(c.config))
+	out := map[string]interface{}{"digest": c.digest()}
 	for k, v := range c.config {
 		if !c.pendingDelete[k] {
 			out[k] = v
@@ -272,7 +285,7 @@ func (f *pveFake) GetConfigCurrent(ctx context.Context, ctid int) (map[string]in
 	if c == nil {
 		return nil, gone(ctid)
 	}
-	out := make(map[string]interface{}, len(c.config))
+	out := map[string]interface{}{"digest": c.digest()}
 	for k, v := range c.config {
 		out[k] = v
 	}
@@ -355,3 +368,98 @@ func (f *pveFake) ListOSTemplates(ctx context.Context) ([]OSTemplate, error) {
 	return nil, nil
 }
 func (f *pveFake) ListPCIDevices(ctx context.Context) ([]PCIDevice, error) { return nil, nil }
+
+// addVolume registers a volume with a fresh guid. Callers hold f.mu.
+func (f *pveFake) addVolume(id string) {
+	f.volumes[id] = true
+	if f.guids[id] == "" {
+		f.nextGUID++
+		f.guids[id] = strconv.Itoa(f.nextGUID)
+	}
+}
+
+// digest is a stand-in for PVE's config digest: it changes whenever the
+// config or its pending section changes. Callers hold f.mu.
+func (c *fakeCT) digest() string {
+	var lines []string
+	for k, v := range c.config {
+		lines = append(lines, "c "+k+"="+v)
+	}
+	for k, v := range c.pending {
+		lines = append(lines, "p "+k+"="+v)
+	}
+	for k := range c.pendingDelete {
+		lines = append(lines, "d "+k)
+	}
+	sort.Strings(lines)
+	sum := sha1.Sum([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
+}
+
+// MoveVolume models move_volume with target-vmid (PVE::API2::LXC
+// move_volume, $load_and_check_reassign_configs and $volume_reassignfn).
+func (f *pveFake) MoveVolume(ctx context.Context, mv VolumeMove) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("move %d %s -> %d %s", mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey)
+	if f.moveErr != nil {
+		if err := f.moveErr(mv); err != nil {
+			return "", err
+		}
+	}
+	src, dst := f.cts[mv.FromCTID], f.cts[mv.ToCTID]
+	switch {
+	case src == nil:
+		return "", gone(mv.FromCTID)
+	case dst == nil:
+		return "", gone(mv.ToCTID)
+	case mv.FromKey == "rootfs" || mv.ToKey == "rootfs":
+		return "", fmt.Errorf("Cannot move to/from 'rootfs'")
+	case mv.FromDigest != "" && mv.FromDigest != src.digest():
+		return "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.FromCTID)
+	case mv.ToDigest != "" && mv.ToDigest != dst.digest():
+		return "", fmt.Errorf("Container %d: detected modified configuration - file changed by other user? Try again.", mv.ToCTID)
+	}
+	entry, ok := src.config[mv.FromKey]
+	if !ok {
+		return "", fmt.Errorf("volume '%s' for container '%d' does not exist", mv.FromKey, mv.FromCTID)
+	}
+	if _, taken := dst.config[mv.ToKey]; taken {
+		return "", fmt.Errorf("Target volume key '%s' is already in use for container '%d'", mv.ToKey, mv.ToCTID)
+	}
+	vol, opts, _ := strings.Cut(entry, ",")
+	if strings.HasPrefix(vol, "/") {
+		return "", fmt.Errorf("Cannot move a bindmount or device mount to another container")
+	}
+	if src.running {
+		return "", fmt.Errorf("Cannot move in-use volume while the source CT is running - detach or shutdown first")
+	}
+	storage, _, _ := strings.Cut(vol, ":")
+	n := 0
+	var newVol string
+	for {
+		newVol = fmt.Sprintf("%s:subvol-%d-disk-%d", storage, mv.ToCTID, n)
+		if !f.volumes[newVol] {
+			break
+		}
+		n++
+	}
+	f.volumes[newVol] = true
+	f.guids[newVol] = f.guids[vol]
+	delete(f.volumes, vol)
+	delete(f.guids, vol)
+	delete(src.config, mv.FromKey)
+	dst.config[mv.ToKey] = newVol + "," + opts
+	return fmt.Sprintf("UPID:zeus:move:%d-%s>%d-%s", mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey), nil
+}
+
+func (f *pveFake) VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	guid, ok := f.guids[volumeID]
+	if !ok {
+		return nil, fmt.Errorf("volume %q: dataset does not exist", volumeID)
+	}
+	storage, name, _ := strings.Cut(volumeID, ":")
+	return &VolumeIdentity{VolumeID: volumeID, Storage: storage, Dataset: storage + "/" + name, GUID: guid}, nil
+}

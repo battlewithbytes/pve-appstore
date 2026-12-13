@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/battlewithbytes/pve-appstore/internal/engine"
@@ -15,6 +17,8 @@ import (
 // delegate to the pct package since they have no REST API equivalent.
 type Manager struct {
 	client *Client
+	// zfsGUID reads a dataset's guid; replaced in tests.
+	zfsGUID func(ctx context.Context, dataset string) (string, error)
 }
 
 // compile-time check that Manager implements engine.ContainerManager
@@ -22,7 +26,7 @@ var _ engine.ContainerManager = (*Manager)(nil)
 
 // NewManager creates a new Manager wrapping the given Client.
 func NewManager(client *Client) *Manager {
-	return &Manager{client: client}
+	return &Manager{client: client, zfsGUID: readZFSGUID}
 }
 
 func (m *Manager) AllocateCTID(ctx context.Context) (int, error) {
@@ -330,4 +334,72 @@ func (m *Manager) ListPCIDevices(ctx context.Context) ([]engine.PCIDevice, error
 		})
 	}
 	return result, nil
+}
+
+func (m *Manager) MoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
+	return m.client.MoveVolumeToCT(ctx, mv.FromCTID, mv.FromKey, mv.ToCTID, mv.ToKey, mv.FromDigest, mv.ToDigest)
+}
+
+// zfsSubvolRe matches the volume names PVE gives container volumes on a
+// zfspool storage. Anything else is refused rather than passed to zfs.
+var zfsSubvolRe = regexp.MustCompile(`^subvol-[0-9]+-disk-[0-9]+$`)
+
+// zfsPoolRe matches a zfspool storage's pool setting (a pool or dataset path).
+var zfsPoolRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]*(/[A-Za-z0-9][A-Za-z0-9_.:-]*)*$`)
+
+// VolumeIdentity reads the ZFS guid of a container volume on a zfspool
+// storage. The guid does not change when PVE renames the dataset during a
+// move_volume reassignment, so it identifies the data wherever it ends up.
+func (m *Manager) VolumeIdentity(ctx context.Context, volumeID string) (*engine.VolumeIdentity, error) {
+	storage, volname, ok := strings.Cut(volumeID, ":")
+	if !ok || storage == "" {
+		return nil, fmt.Errorf("volume %q: not a storage:volume ID", volumeID)
+	}
+	storages, err := m.client.ListStorages(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var si *StorageInfo
+	for i := range storages {
+		if storages[i].ID == storage {
+			si = &storages[i]
+			break
+		}
+	}
+	if si == nil {
+		return nil, fmt.Errorf("volume %q: storage %q not found", volumeID, storage)
+	}
+	if si.Type != "zfspool" {
+		return nil, fmt.Errorf("volume %q on %s storage %q: %w", volumeID, si.Type, storage, engine.ErrNoVolumeIdentity)
+	}
+	if !zfsSubvolRe.MatchString(volname) || !zfsPoolRe.MatchString(si.Pool) {
+		return nil, fmt.Errorf("volume %q (pool %q): unexpected ZFS volume name", volumeID, si.Pool)
+	}
+	dataset := si.Pool + "/" + volname
+	guid, err := m.zfsGUID(ctx, dataset)
+	if err != nil {
+		return nil, fmt.Errorf("volume %q: reading ZFS guid of %s: %w", volumeID, dataset, err)
+	}
+	return &engine.VolumeIdentity{VolumeID: volumeID, Storage: storage, Dataset: dataset, GUID: guid}, nil
+}
+
+// zfsGUIDRe matches a ZFS guid as printed by zfs get -p (an unsigned 64-bit
+// decimal).
+var zfsGUIDRe = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+
+// readZFSGUID runs zfs get for one filesystem dataset. Reading properties does
+// not need root.
+func readZFSGUID(ctx context.Context, dataset string) (string, error) {
+	out, err := exec.CommandContext(ctx, "zfs", "get", "-H", "-p", "-o", "value", "guid", dataset).Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok && len(ee.Stderr) > 0 {
+			return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return "", err
+	}
+	guid := strings.TrimSpace(string(out))
+	if !zfsGUIDRe.MatchString(guid) {
+		return "", fmt.Errorf("unexpected guid %q", guid)
+	}
+	return guid, nil
 }

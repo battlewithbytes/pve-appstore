@@ -83,6 +83,13 @@ type ContainerManager interface {
 	GetConfigCurrent(ctx context.Context, ctid int) (map[string]interface{}, error)
 	UpdateConfig(ctx context.Context, ctid int, params url.Values) error
 	DetachMountPoints(ctx context.Context, ctid int, indexes []int) error
+	// MoveVolume reassigns a mount point volume from one stopped container to
+	// another on the same node (PVE move_volume with target-vmid). It returns
+	// the PVE task ID whenever the task was started, even if it then failed.
+	MoveVolume(ctx context.Context, mv VolumeMove) (upid string, err error)
+	// VolumeIdentity returns the backend identity of a container volume. Only
+	// ZFS volumes are supported; others return ErrNoVolumeIdentity.
+	VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error)
 	GetStorageInfo(ctx context.Context, storageID string) (*StorageInfo, error)
 	ListStorages(ctx context.Context) ([]StorageInfo, error)
 	ListBridges(ctx context.Context) ([]BridgeInfo, error)
@@ -92,6 +99,31 @@ type ContainerManager interface {
 	ListOSTemplates(ctx context.Context) ([]OSTemplate, error)
 	ListPCIDevices(ctx context.Context) ([]PCIDevice, error)
 }
+
+// VolumeMove names one volume reassignment between containers. The digests
+// are the configs' digests as last read; PVE refuses the move if either
+// config has changed since. Empty digests skip that check.
+type VolumeMove struct {
+	FromCTID   int
+	FromKey    string // mpN in the source config
+	ToCTID     int
+	ToKey      string // mpN in the target config; must be free
+	FromDigest string
+	ToDigest   string
+}
+
+// VolumeIdentity identifies a volume independently of its name, which PVE
+// changes when it reassigns the volume to another container.
+type VolumeIdentity struct {
+	VolumeID string // storage:volname, as in the container config
+	Storage  string
+	Dataset  string // ZFS dataset, e.g. fast-pool/subvol-126-disk-1
+	GUID     string // ZFS guid property; survives renames
+}
+
+// ErrNoVolumeIdentity is returned by VolumeIdentity for a volume whose storage
+// has no stable identity the appstore can read.
+var ErrNoVolumeIdentity = errors.New("volume identity is not available for this storage")
 
 // PCIDevice represents a PCI device from the Proxmox hardware API.
 type PCIDevice struct {

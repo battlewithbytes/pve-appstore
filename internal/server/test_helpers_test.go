@@ -60,6 +60,12 @@ func (m *mockCM) GetConfigCurrent(ctx context.Context, ctid int) (map[string]int
 func (m *mockCM) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
 	return nil
 }
+func (m *mockCM) MoveVolume(ctx context.Context, mv engine.VolumeMove) (string, error) {
+	return "", fmt.Errorf("not supported in this mock")
+}
+func (m *mockCM) VolumeIdentity(ctx context.Context, volumeID string) (*engine.VolumeIdentity, error) {
+	return nil, engine.ErrNoVolumeIdentity
+}
 func (m *mockCM) DetachMountPoints(ctx context.Context, ctid int, indexes []int) error { return nil }
 func (m *mockCM) ConfigureDevices(ctid int, devices []engine.DevicePassthrough) error  { return nil }
 func (m *mockCM) MountHostPath(ctid int, mpIndex int, hostPath, containerPath string, readOnly bool) error {
