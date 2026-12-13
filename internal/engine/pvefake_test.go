@@ -42,11 +42,16 @@ type pveFake struct {
 	moveFault func(mv VolumeMove) string
 	tasks     map[string]*fakeTask
 	nextTask  int
-	ha        map[int]bool // HA-managed CTs
-	haErr     error        // IsHAManaged fails
+	ha        map[int]bool      // HA-managed CTs
+	haErr     error             // IsHAManaged fails
+	updateErr map[int]error     // UpdateConfig of that CT fails
+	onCreate  func(ctid int)    // called with f.mu held after a create
+	storType  map[string]string // GetStorageInfo type; default zfspool
+	startErr  map[int]error     // Start of that CT fails
 	snapshots map[int][]string
 	// snapshotVolumes lists volumes a CT's snapshots reference.
 	snapshotVolumes map[int][]string
+	noIdentity      map[string]bool // storages without volume identity
 	calls           []string
 	failExec        bool // provisioning commands fail
 
@@ -67,7 +72,7 @@ var fakeVolRe = regexp.MustCompile(`^[^:]+:subvol-(\d+)-disk-\d+$`)
 
 func newPVEFake() *pveFake {
 	return &pveFake{nextID: 200, cts: map[int]*fakeCT{}, volumes: map[string]bool{}, guids: map[string]string{}, nextGUID: 1000,
-		tasks: map[string]*fakeTask{}, ha: map[int]bool{}, snapshots: map[int][]string{}, snapshotVolumes: map[int][]string{}}
+		tasks: map[string]*fakeTask{}, ha: map[int]bool{}, snapshots: map[int][]string{}, snapshotVolumes: map[int][]string{}, noIdentity: map[string]bool{}}
 }
 
 func (f *pveFake) record(format string, args ...interface{}) {
@@ -80,8 +85,16 @@ func (f *pveFake) addCT(ctid int, running bool, cfg map[string]string) {
 	defer f.mu.Unlock()
 	c := &fakeCT{running: running, config: map[string]string{"net0": "name=eth0,bridge=vmbr0,hwaddr=BC:24:11:00:00:01,ip=dhcp"},
 		pending: map[string]string{}, pendingDelete: map[string]bool{}}
+	if cfg["rootfs"] == "" {
+		c.config["rootfs"] = fmt.Sprintf("fast-pool:subvol-%d-disk-90,size=4G", ctid)
+	}
 	for k, v := range cfg {
 		c.config[k] = v
+	}
+	for k, v := range c.config {
+		if k != "rootfs" && !volumeKeyRe.MatchString(k) {
+			continue
+		}
 		if src := strings.SplitN(v, ",", 2)[0]; !strings.HasPrefix(src, "/") {
 			f.addVolume(src)
 		}
@@ -144,6 +157,9 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 	c := &fakeCT{config: map[string]string{"rootfs": fmt.Sprintf("%s:subvol-%d-disk-0", opts.Storage, opts.CTID)},
 		pending: map[string]string{}, pendingDelete: map[string]bool{}}
 	f.addVolume(c.config["rootfs"])
+	if opts.Tags != "" {
+		c.config["tags"] = opts.Tags
+	}
 	for _, mp := range opts.MountPoints {
 		key := fmt.Sprintf("mp%d", mp.Index)
 		if mp.Type == "bind" {
@@ -158,6 +174,9 @@ func (f *pveFake) Create(ctx context.Context, opts CreateOptions) error {
 		c.config[key] = vol + ",mp=" + mp.MountPath
 	}
 	f.cts[opts.CTID] = c
+	if f.onCreate != nil {
+		f.onCreate(opts.CTID)
+	}
 	return nil
 }
 
@@ -165,6 +184,9 @@ func (f *pveFake) Start(ctx context.Context, ctid int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("start %d", ctid)
+	if err := f.startErr[ctid]; err != nil {
+		return err
+	}
 	c := f.cts[ctid]
 	if c == nil {
 		return gone(ctid)
@@ -299,7 +321,30 @@ func (f *pveFake) GetConfigCurrent(ctx context.Context, ctid int) (map[string]in
 	return out, nil
 }
 
-func (f *pveFake) UpdateConfig(ctx context.Context, ctid int, params url.Values) error { return nil }
+// UpdateConfig applies plain key=value settings and "delete" to the applied
+// config (enough for onboot and similar options).
+func (f *pveFake) UpdateConfig(ctx context.Context, ctid int, params url.Values) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("set %d %s", ctid, params.Encode())
+	if err := f.updateErr[ctid]; err != nil {
+		return err
+	}
+	c := f.cts[ctid]
+	if c == nil {
+		return gone(ctid)
+	}
+	for k, vals := range params {
+		if k == "delete" {
+			for _, d := range strings.Split(vals[0], ",") {
+				delete(c.config, d)
+			}
+			continue
+		}
+		c.config[k] = vals[0]
+	}
+	return nil
+}
 
 // DetachMountPoints models update_pct_config: on a stopped CT mpN becomes
 // unusedN; on a running CT the delete stays pending and mpN remains.
@@ -346,6 +391,9 @@ func (f *pveFake) GetStorageInfo(ctx context.Context, storageID string) (*Storag
 			}
 		}
 		<-f.blockStorage
+	}
+	if t := f.storType[storageID]; t != "" {
+		return &StorageInfo{ID: storageID, Type: t}, nil
 	}
 	return &StorageInfo{ID: storageID, Type: "zfspool"}, nil
 }
@@ -484,9 +532,11 @@ func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, e
 		fault = f.moveFault(mv)
 	}
 	if fault == moveRefused {
-		return "", fmt.Errorf("move refused (injected)")
+		return "", fmt.Errorf("%w: move refused (injected)", ErrTaskNotStarted)
 	}
 	if _, _, err := f.moveChecks(mv); err != nil {
+		// PVE's checks die with HTTP 500, which does not prove that no
+		// task started, so this is not ErrTaskNotStarted.
 		return "", err
 	}
 	f.nextTask++
@@ -619,6 +669,10 @@ func (f *pveFake) ListSnapshots(ctx context.Context, ctid int) ([]string, error)
 func (f *pveFake) VolumeIdentity(ctx context.Context, volumeID string) (*VolumeIdentity, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	storage0, _, _ := strings.Cut(volumeID, ":")
+	if f.noIdentity[storage0] {
+		return nil, fmt.Errorf("volume %q: %w", volumeID, ErrNoVolumeIdentity)
+	}
 	guid, ok := f.guids[volumeID]
 	if !ok {
 		return nil, fmt.Errorf("volume %q: dataset does not exist", volumeID)

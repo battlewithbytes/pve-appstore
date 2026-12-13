@@ -396,7 +396,7 @@ export function InstallWizard({ app, onClose, replaceExisting, keepVolumes, exis
           <>
             <SectionTitle>Mounts</SectionTitle>
             <div className="text-[11px] text-text-muted font-mono mb-2 border-l-2 border-primary/30 pl-2">
-              Managed volumes are deleted whenever the container is destroyed (uninstall, update, rebuild). Choose a host path to keep data outside the container.
+              Managed volumes are kept across updates and rebuilds (on ZFS storage) but deleted on uninstall. Choose a host path to keep data outside the container.
             </div>
 
             {/* Managed volumes with toggle: PVE Volume vs Host Path */}

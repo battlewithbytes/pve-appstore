@@ -110,7 +110,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
       setUpdating(true)
       setShowUpdateDialog(false)
       try {
-        // The dialog the user just confirmed states that the old container is destroyed.
+        // The dialog the user just confirmed states that only the data volumes and bind mounts are carried over.
         const j = await api.update(detail.id, { acknowledge_data_loss: true })
         window.location.hash = `#/job/${j.id}`
       } catch (e: unknown) {
@@ -137,7 +137,7 @@ export function InstallDetailView({ id, requireAuth }: { id: string; requireAuth
         } else {
           // onboot is part of the edit request: the server applies it to the
           // replacement container, and saves it only if the rebuild succeeds.
-          // The rebuild banner the user confirmed states that the old container is destroyed.
+          // The rebuild banner the user confirmed states that only the data volumes and bind mounts are carried over.
           const j = await api.editInstall(detail.id, { ...req, acknowledge_data_loss: true })
           window.location.hash = `#/job/${j.id}`
         }
@@ -468,12 +468,12 @@ export function UpdateDialog({ appName, ctid, currentVersion, newVersion, isRunn
 
         {isRunning && (
           <div className="mb-4 p-2.5 bg-status-warning/10 border border-status-warning/30 rounded text-status-warning text-xs font-mono">
-            Warning: Container CT {ctid} is currently running. It will be stopped and recreated during the update.
+            Container CT {ctid} is running. It is stopped while the new version takes over its data.
           </div>
         )}
 
         <p className="text-xs text-text-muted mb-4 font-mono">
-          This destroys the current container and everything stored inside it, then creates a new one with the latest version. Bind-mounted host folders are kept. Apps with managed data volumes can't be updated yet: Proxmox deletes a container's data volumes when the container is destroyed, so they can't be kept yet.
+          A new container is built with the latest version. The data volumes and bind-mounted host folders move to it; anything else stored inside the current container (its OS, packages, files outside the volumes) is not carried over. The current container is removed only once the new one works. If the update fails before the new container starts, the current one is restored; if it fails after, both are left stopped for you to check. The container's root disk, the new one's storage and the data volumes must be on ZFS.
         </p>
 
         <div className="flex gap-3 justify-end">
@@ -596,7 +596,7 @@ export function ConfigureDialog({ detail, appInfo, isRunning, onConfirm, onCance
         {hasChanges && (
           needsRebuild ? (
             <div className="mb-4 p-2.5 bg-status-warning/10 border border-status-warning/30 rounded text-status-warning text-xs font-mono">
-              Container will be rebuilt to apply these changes.{isRunning ? ' It will be stopped during this operation.' : ''} Everything stored inside the container is lost; bind-mounted host folders and the MAC address (IP) are kept. Apps with managed data volumes can't be rebuilt yet.
+              A new container is built to apply these changes.{isRunning ? ' The current one is stopped while it takes over.' : ''} Data volumes, bind-mounted host folders and the MAC address (IP) are kept; anything else stored inside the container is not. The current container is removed only once the new one works.
             </div>
           ) : (
             <div className="mb-4 p-2.5 bg-primary/10 border border-primary/30 rounded text-primary text-xs font-mono">

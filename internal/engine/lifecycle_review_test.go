@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,11 +91,12 @@ type blockedConfigRead struct {
 	*pveFake
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (f *blockedConfigRead) GetConfigCurrent(ctx context.Context, ct int) (map[string]interface{}, error) {
 	if ct == 150 {
-		close(f.entered)
+		f.once.Do(func() { close(f.entered) })
 		<-f.release
 	}
 	return f.pveFake.GetConfigCurrent(ctx, ct)
@@ -421,25 +423,6 @@ func TestStackMountRecordsKeepSharedHostPath(t *testing.T) {
 }
 
 // Review of the upstreamed start/stop, onboot and output-masking change.
-
-func TestEditOnbootIsNotAppliedWhenRebuildIsRefused(t *testing.T) {
-	f := newPVEFake()
-	f.addCT(108, true, map[string]string{"mp0": "fast-pool:subvol-108-disk-1,mp=/etc/gitlab"})
-	dir := t.TempDir()
-	e := newSafetyEngine(t, dir, f)
-	inst := gitlabInstall(108)
-	inst.OnBoot = true
-	seedInstall(t, e, inst)
-	off := false
-	_, err := e.EditInstall("inst-gitlab", EditRequest{OnBoot: &off, Cores: 4, AcknowledgeDataLoss: true})
-	asRefused(t, err)
-	if got, _ := reopen(t, dir).GetInstall("inst-gitlab"); !got.OnBoot {
-		t.Fatal("onboot changed although the rebuild was refused")
-	}
-	if len(f.called("")) != 0 {
-		t.Fatalf("refused edit touched Proxmox: %v", f.called(""))
-	}
-}
 
 func TestEditOnbootIsSavedWithTheRebuild(t *testing.T) {
 	f := newPVEFake()

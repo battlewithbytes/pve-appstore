@@ -146,6 +146,11 @@ type VolumeIdentity struct {
 	GUID     string // ZFS guid property; survives renames
 }
 
+// ErrTaskNotStarted marks an error PVE answered before starting a task, so
+// the request is known to have changed nothing. Any other error from a
+// request that starts a task leaves its outcome unknown.
+var ErrTaskNotStarted = errors.New("PVE refused the request before starting a task")
+
 // ErrNoVolumeIdentity is returned by VolumeIdentity for a volume whose storage
 // has no stable identity the appstore can read.
 var ErrNoVolumeIdentity = errors.New("volume identity is not available for this storage")
@@ -239,6 +244,19 @@ func New(cfg *config.Config, cat *catalog.Catalog, dataDir string, cm ContainerM
 		cancels: make(map[string]context.CancelFunc),
 	}
 
+	// Unfinished build-beside rebuilds are settled from their journals, not
+	// by the generic orphan cleanup, which would destroy a replacement that
+	// may hold the install's data. A journal that cannot be read stops startup.
+	journals, err := store.OpenRebuildJournals()
+	if err != nil {
+		store.Close()
+		return nil, fmt.Errorf("reading rebuild journals: %w", err)
+	}
+	journaled := make(map[string]bool, len(journals))
+	for _, j := range journals {
+		journaled[j.JobID] = true
+	}
+
 	// Recover orphaned jobs from previous run and clean up their containers
 	if orphans, err := store.RecoverOrphanedJobs(); err != nil {
 		fmt.Printf("  engine:  warning: orphan recovery failed: %v\n", err)
@@ -246,9 +264,20 @@ func New(cfg *config.Config, cat *catalog.Catalog, dataDir string, cm ContainerM
 		fmt.Printf("  engine:  recovered %d orphaned job(s) from previous run\n", len(orphans))
 		if cm != nil {
 			for _, o := range orphans {
+				if journaled[o.ID] {
+					continue
+				}
+				if j, err := store.GetRebuildJournal(o.ID); err != nil || j != nil {
+					// A finished journal: the rebuild settled itself. An
+					// unreadable one: leave the containers alone.
+					continue
+				}
 				e.recoverOrphan(o)
 			}
 		}
+	}
+	if cm != nil && len(journals) > 0 {
+		e.recoverRebuilds(journals)
 	}
 
 	return e, nil
@@ -320,13 +349,18 @@ func (e *Engine) recoverOrphan(o *Job) {
 // create (for example the install's existing container during a rebuild) is
 // never touched here.
 func (e *Engine) CancelJob(jobID string) error {
+	// Cancel under e.mu: a build-beside rebuild removes its entry under the
+	// same lock at its commit boundary, so a cancel is either seen before the
+	// commit or refused.
 	e.mu.Lock()
 	cancel, ok := e.cancels[jobID]
+	if ok {
+		cancel()
+	}
 	e.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("job %q is not running", jobID)
 	}
-	cancel()
 
 	job, err := e.store.GetJob(jobID)
 	if err == nil && job.CreatedCTID > 0 {
@@ -334,6 +368,13 @@ func (e *Engine) CancelJob(jobID string) error {
 			// Use independent context: cancellation cleanup must complete even if caller disconnects
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cleanCancel()
+			// A rebuild's replacement is stopped only once it is proven to be
+			// the container the rebuild created.
+			if j, jerr := e.store.GetRebuildJournal(jobID); jerr != nil {
+				return
+			} else if j != nil && (j.NewCTID != job.CreatedCTID || e.proveCT(cleanCtx, j.NewCTID, j.NewRootGUID) != nil) {
+				return
+			}
 			_ = e.cm.Stop(cleanCtx, job.CreatedCTID)
 		}()
 	}
@@ -355,6 +396,9 @@ func (e *Engine) StartContainer(installID string) error {
 	if inst.Status == "uninstalled" || inst.CTID == 0 {
 		return fmt.Errorf("install %q has no active container", installID)
 	}
+	if err := e.refuseIfRebuildUnfinished("start "+inst.AppName, installID); err != nil {
+		return err
+	}
 	return e.cm.Start(context.Background(), inst.CTID)
 }
 
@@ -372,6 +416,16 @@ func (e *Engine) StopContainer(installID string) error {
 	if inst.Status == "uninstalled" || inst.CTID == 0 {
 		return fmt.Errorf("install %q has no active container", installID)
 	}
+	// A stop is always allowed, but a pending restore after a rolled-back
+	// rebuild must not start the container again afterwards.
+	if j, err := e.openJournalFor(installID); err != nil {
+		return fmt.Errorf("checking for an unfinished rebuild: %w", err)
+	} else if j != nil && j.Phase == bbPhaseRestoring && j.OldWasRunning {
+		j.OldWasRunning = false
+		if err := e.store.PutRebuildJournal(j); err != nil {
+			return fmt.Errorf("saving rebuild journal: %w", err)
+		}
+	}
 	return e.cm.Shutdown(context.Background(), inst.CTID, 30)
 }
 
@@ -388,6 +442,9 @@ func (e *Engine) RestartContainer(ctx context.Context, installID string) error {
 	}
 	if inst.Status == "uninstalled" || inst.CTID == 0 {
 		return fmt.Errorf("install %q has no active container", installID)
+	}
+	if err := e.refuseIfRebuildUnfinished("restart "+inst.AppName, installID); err != nil {
+		return err
 	}
 	if err := e.cm.Shutdown(ctx, inst.CTID, 30); err != nil {
 		// Fallback to force stop
@@ -488,6 +545,9 @@ func (e *Engine) StartInstall(req InstallRequest) (*Job, error) {
 		cur, err := e.store.GetInstall(inst.ID)
 		if err != nil || cur.Status == "uninstalled" {
 			return nil, fmt.Errorf("install %q changed while preparing the replacement; retry", inst.ID)
+		}
+		if err := e.refuseIfRebuildUnfinished("replace "+inst.AppName, inst.ID); err != nil {
+			return nil, err
 		}
 		existing = cur
 	}
@@ -744,12 +804,20 @@ func buildMountPoints(app *catalog.AppManifest, req InstallRequest, preserved []
 // PurgeInstall deletes an "uninstalled" install record from the database.
 // Only works on installs with status "uninstalled" (container already destroyed).
 func (e *Engine) PurgeInstall(installID string) error {
+	release, err := e.reserve("purge", installKey(installID))
+	if err != nil {
+		return err
+	}
+	defer release()
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return fmt.Errorf("install %q not found", installID)
 	}
 	if inst.Status != "uninstalled" {
 		return fmt.Errorf("can only purge uninstalled records (status is %q)", inst.Status)
+	}
+	if err := e.refuseIfRebuildUnfinished("delete this install record", installID); err != nil {
+		return err
 	}
 	return e.store.DeleteInstall(inst.ID)
 }
@@ -807,6 +875,9 @@ func (e *Engine) Uninstall(installID string, keepVolumeNames []string, deleteBin
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
+	}
+	if err := e.refuseIfRebuildUnfinished("uninstall "+inst.AppName, installID); err != nil {
+		return nil, err
 	}
 
 	var keepManaged []MountPoint
@@ -1120,6 +1191,9 @@ func (e *Engine) Reinstall(installID string, req ReinstallRequest) (*Job, error)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
 	}
+	if err := e.refuseIfRebuildUnfinished("reinstall "+inst.AppName, installID); err != nil {
+		return nil, err
+	}
 	if inst.Status != "uninstalled" {
 		return nil, fmt.Errorf("install %q is not uninstalled (status: %s)", installID, inst.Status)
 	}
@@ -1264,7 +1338,7 @@ func (e *Engine) Update(installID string, req ReinstallRequest) (*Job, error) {
 	if !isNewerVersion(app.Version, inst.AppVersion) {
 		return nil, fmt.Errorf("no update available: catalog version %s is not newer than installed %s", app.Version, inst.AppVersion)
 	}
-	if err := refuseManagedVolumes("update "+inst.AppName, inst.MountPoints); err != nil {
+	if err := e.refuseIfRebuildUnfinished("update "+inst.AppName, installID); err != nil {
 		return nil, err
 	}
 	if err := requireDataLossAck("Updating "+inst.AppName, req.AcknowledgeDataLoss); err != nil {
@@ -1283,7 +1357,7 @@ func (e *Engine) Update(installID string, req ReinstallRequest) (*Job, error) {
 	snap := job.snapshot() // taken before the goroutine starts mutating job
 	launched = true
 	e.launch(job, release, func(ctx context.Context) {
-		e.runRebuild(ctx, job, inst, app, fmt.Sprintf("update of %s from v%s to v%s", app.Name, inst.AppVersion, app.Version))
+		e.runBuildBeside(ctx, job, inst, app, fmt.Sprintf("update of %s from v%s to v%s", app.Name, inst.AppVersion, app.Version))
 	})
 	return snap, nil
 }
@@ -1362,104 +1436,12 @@ func (e *Engine) newUpdateJob(inst *Install, app *catalog.AppManifest, req Reins
 	}
 }
 
-// runRebuild replaces inst's container with a fresh one built from job. The old
-// container is only touched after every side-effect-free check has passed and
-// the job has not been cancelled; once it is gone the install is recorded as
-// having no container, so a failure or restart can never leave a "running"
-// install pointing at a container that no longer exists.
-func (e *Engine) runRebuild(bg context.Context, job *Job, inst *Install, app *catalog.AppManifest, what string) {
-	ictx := &installContext{ctx: bg, engine: e, job: job, manifest: app}
-	ictx.info("Starting %s", what)
-
-	// Prefer user-set MAC from install record; otherwise keep the old container's
-	// MAC so DHCP hands the replacement the same IP.
-	if inst.MACAddress != "" {
-		ictx.hwAddr = inst.MACAddress
-		ictx.info("Using stored MAC address: %s", ictx.hwAddr)
-	} else if inst.CTID > 0 {
-		if cfg, err := e.cm.GetConfig(bg, inst.CTID); err == nil {
-			if net0, ok := cfg["net0"].(string); ok {
-				ictx.hwAddr = extractHWAddr(net0)
-				if ictx.hwAddr != "" {
-					ictx.info("Preserved MAC address from container: %s", ictx.hwAddr)
-				}
-			}
-		} else {
-			ictx.warn("Could not read container config for MAC address: %v", err)
-		}
-	}
-
-	// 1. Checks with no side effects. A failure here leaves everything as it was.
-	if !e.runPipeline(ictx, preflightSteps) {
-		ictx.info("The existing container CT %d was not touched", inst.CTID)
-		return
-	}
-	if bg.Err() != nil {
-		ictx.finish(StateCancelled, "cancelled by user")
-		ictx.info("Cancelled before the existing container CT %d was touched", inst.CTID)
-		return
-	}
-
-	// 2. Retire the old container. retireContainer re-checks the live config and
-	// refuses if any managed volume would be deleted with it.
-	if inst.CTID > 0 {
-		ictx.transition("destroying_old_container")
-		if err := e.retireContainer(bg, inst.CTID, ictx); err != nil {
-			if errors.Is(err, errCancelledBeforeDestroy) {
-				ictx.finish(StateCancelled, "cancelled by user")
-				ictx.info("Cancelled before the existing container CT %d was touched", inst.CTID)
-				return
-			}
-			ictx.log("error", "%v", err)
-			ictx.finish(StateFailed, err.Error())
-			return
-		}
-		inst.CTID = 0
-		inst.Status = "error"
-		if err := e.store.UpdateInstall(inst); err != nil {
-			ictx.warn("Could not record that the old container is gone: %v", err)
-		}
-	}
-
-	// 3. Build the replacement.
-	if !e.runPipeline(ictx, createSteps) {
-		ictx.warn("The old container was destroyed and the replacement failed; the install is marked as error")
-		return
-	}
-
-	// 4. Record the result.
-	e.commitRebuild(ictx, inst, app)
-	ictx.info("Done: %s (CT %d).", what, job.CTID)
-}
-
 // commitRebuild records a successful rebuild: the job's terminal state and the
 // install record it produced, in one transaction. If saving fails the new
 // container is left running for a human; it is never destroyed here.
 func (e *Engine) commitRebuild(ictx *installContext, inst *Install, app *catalog.AppManifest) {
 	job := ictx.job
-	updated := *inst
-	updated.CTID = job.CTID
-	updated.Status = "running"
-	updated.AppVersion = app.Version
-	if app.Source != "" {
-		updated.AppSource = app.Source
-	}
-	updated.Storage = job.Storage
-	updated.Bridge = job.Bridge
-	updated.Cores = job.Cores
-	updated.MemoryMB = job.MemoryMB
-	updated.DiskGB = job.DiskGB
-	updated.Hostname = job.Hostname
-	updated.IPAddress = job.IPAddress
-	updated.MACAddress = job.MACAddress
-	updated.OnBoot = job.OnBoot
-	updated.Unprivileged = job.Unprivileged
-	updated.Inputs = job.Inputs
-	updated.Outputs = job.Outputs
-	updated.MountPoints = job.MountPoints
-	updated.Devices = job.Devices
-	updated.EnvVars = job.EnvVars
-	updated.CPUPin = job.CPUPin
+	updated := rebuiltInstall(inst, job, app)
 
 	now := time.Now()
 	job.State = StateCompleted
@@ -1509,7 +1491,7 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 	if !ok {
 		return nil, fmt.Errorf("app %q not found in catalog", inst.AppID)
 	}
-	if err := refuseManagedVolumes("edit "+inst.AppName, inst.MountPoints); err != nil {
+	if err := e.refuseIfRebuildUnfinished("edit "+inst.AppName, installID); err != nil {
 		return nil, err
 	}
 	if err := requireDataLossAck("Editing "+inst.AppName, req.AcknowledgeDataLoss); err != nil {
@@ -1608,7 +1590,7 @@ func (e *Engine) EditInstall(installID string, req EditRequest) (*Job, error) {
 	snap := job.snapshot() // taken before the goroutine starts mutating job
 	launched = true
 	e.launch(job, release, func(ctx context.Context) {
-		e.runRebuild(ctx, job, inst, app, fmt.Sprintf("edit of %s (CTID %d)", app.Name, inst.CTID))
+		e.runBuildBeside(ctx, job, inst, app, fmt.Sprintf("edit of %s (CTID %d)", app.Name, inst.CTID))
 	})
 	return snap, nil
 }
@@ -1644,6 +1626,9 @@ func (e *Engine) ReconfigureInstall(installID string, req ReconfigureRequest) (*
 		return nil, err
 	}
 	defer release()
+	if err := e.refuseIfRebuildUnfinished("reconfigure this install", installID); err != nil {
+		return nil, err
+	}
 	inst, err := e.store.GetInstall(installID)
 	if err != nil {
 		return nil, fmt.Errorf("install %q not found", installID)
