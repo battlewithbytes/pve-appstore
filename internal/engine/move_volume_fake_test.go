@@ -221,3 +221,44 @@ func TestFakeHAAndSnapshots(t *testing.T) {
 		t.Error("ListSnapshots of a missing CT should fail")
 	}
 }
+
+// PVE checks again inside the task, under both config locks, so a change
+// made while the task waited fails it before anything is renamed.
+func TestFakeQueuedMoveRechecksInsideTheTask(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]func(f *pveFake){
+		"source config changed": func(f *pveFake) { f.cts[150].config["memory"] = "1024" },
+		"target config changed": func(f *pveFake) { f.cts[200].config["memory"] = "1024" },
+		"source started":        func(f *pveFake) { f.cts[150].running = true },
+		"snapshot uses it":      func(f *pveFake) { f.snapshotVolumes[150] = []string{"fast-pool:subvol-150-disk-1"} },
+		"target key taken":      func(f *pveFake) { f.cts[200].config["mp0"] = "fast-pool:subvol-200-disk-5,mp=/y" },
+		"source locked":         func(f *pveFake) { f.cts[150].config["lock"] = "backup" },
+		"target destroyed":      func(f *pveFake) { delete(f.cts, 200) },
+		"source destroyed":      func(f *pveFake) { delete(f.cts, 150) },
+	}
+	for name, change := range cases {
+		f := moveFixture()
+		f.moveFault = func(VolumeMove) string { return moveKeepRunning }
+		src, _ := f.GetConfigCurrent(ctx, 150)
+		dst, _ := f.GetConfigCurrent(ctx, 200)
+		upid, err := f.StartMoveVolume(ctx, VolumeMove{FromCTID: 150, FromKey: "mp0", ToCTID: 200, ToKey: "mp0",
+			FromDigest: src["digest"].(string), ToDigest: dst["digest"].(string)})
+		if err != nil || upid == "" {
+			t.Fatalf("%s: submit: %q %v", name, upid, err)
+		}
+		f.mu.Lock()
+		change(f)
+		f.mu.Unlock()
+		f.finishTasks()
+		st, err := f.TaskStatus(ctx, upid)
+		if err != nil || st.Running || st.Succeeded() {
+			t.Errorf("%s: task %+v %v; want a failed task", name, st, err)
+		}
+		if !f.volumeExists("fast-pool:subvol-150-disk-1") {
+			t.Errorf("%s: the volume was renamed", name)
+		}
+		if f.volumeExists("fast-pool:subvol-200-disk-0") {
+			t.Errorf("%s: a target volume appeared", name)
+		}
+	}
+}

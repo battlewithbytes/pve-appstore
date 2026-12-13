@@ -470,9 +470,11 @@ func (f *pveFake) moveChecks(mv VolumeMove) (vol, opts string, err error) {
 }
 
 // StartMoveVolume models move_volume with target-vmid (PVE::API2::LXC
-// move_volume): the checks run before the task starts; the task renames the
-// volume for the target, removes the source entry, then writes the target
-// entry (to pending if the target is running).
+// move_volume): the checks run before the task starts and again inside it
+// under both config locks; the task then renames the volume for the target,
+// removes the source entry and writes the target entry (to pending if the
+// target is running). A check that fails inside the task fails the task
+// without changing anything.
 func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -484,8 +486,7 @@ func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, e
 	if fault == moveRefused {
 		return "", fmt.Errorf("move refused (injected)")
 	}
-	vol, opts, err := f.moveChecks(mv)
-	if err != nil {
+	if _, _, err := f.moveChecks(mv); err != nil {
 		return "", err
 	}
 	f.nextTask++
@@ -493,6 +494,11 @@ func (f *pveFake) StartMoveVolume(ctx context.Context, mv VolumeMove) (string, e
 	task := &fakeTask{}
 	f.tasks[upid] = task
 	run := func() {
+		vol, opts, err := f.moveChecks(mv)
+		if err != nil {
+			task.exit = err.Error()
+			return
+		}
 		if fault == moveFailRename {
 			task.exit = "rename failed (injected)"
 			return
